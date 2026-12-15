@@ -5,7 +5,6 @@ import csv
 import importlib.util
 import json
 import math
-import random
 import shutil
 import subprocess
 import sys
@@ -19,7 +18,8 @@ PREPARE_SCRIPT = PIPELINE_DIR / "bin" / "prepare_phenotype.py"
 COLLECT_SCRIPT = PIPELINE_DIR / "bin" / "collect_results.py"
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 HAS_MATPLOTLIB = importlib.util.find_spec("matplotlib") is not None
-HAS_PLINK2 = shutil.which("plink2") is not None
+PLINK2_BIN = shutil.which("plink2")
+HAS_PLINK2 = PLINK2_BIN is not None
 
 
 def _make_v2_manifest(samples: list[str], cohort_key: str = "cohort") -> dict:
@@ -300,73 +300,43 @@ def _run_collect(
     return done, out_dir
 
 
+def _sumstats_row(
+    chrom: str,
+    pos: str,
+    p_value: str,
+    *,
+    beta: str = "0.1",
+    se: str = "0.2",
+    t_stat: str = "0.5",
+) -> dict[str, str]:
+    clean_chrom = chrom[3:] if chrom.startswith("chr") else chrom
+    return {
+        "#CHROM": chrom,
+        "POS": pos,
+        "ID": f"{clean_chrom}:{pos}:A:G",
+        "REF": "A",
+        "ALT": "G",
+        "A1": "G",
+        "OBS_CT": "25",
+        "BETA": beta,
+        "SE": se,
+        "T_STAT": t_stat,
+        "P": p_value,
+    }
+
+
 def _synthetic_sumstats_rows(count: int = 250) -> list[dict[str, str]]:
-    rows = []
-    # Include p == 0.0 (underflow), genome-wide hit, suggestive hit, NA, and normal rows.
-    rows.append(
-        {
-            "#CHROM": "1",
-            "POS": "100000",
-            "ID": "1:100000:A:G",
-            "REF": "A",
-            "ALT": "G",
-            "A1": "G",
-            "OBS_CT": "25",
-            "BETA": "2.4",
-            "SE": "0.05",
-            "T_STAT": "48.0",
-            "P": "0",
-        }
-    )
-    rows.append(
-        {
-            "#CHROM": "chr2",
-            "POS": "200000",
-            "ID": "2:200000:C:T",
-            "REF": "C",
-            "ALT": "T",
-            "A1": "T",
-            "OBS_CT": "25",
-            "BETA": "1.2",
-            "SE": "0.18",
-            "T_STAT": "6.6",
-            "P": "1.2e-9",
-        }
-    )
-    rows.append(
-        {
-            "#CHROM": "22",
-            "POS": "300000",
-            "ID": "22:300000:G:A",
-            "REF": "G",
-            "ALT": "A",
-            "A1": "A",
-            "OBS_CT": "25",
-            "BETA": "0.0",
-            "SE": "NA",
-            "T_STAT": "NA",
-            "P": "NA",
-        }
-    )
+    # Include p == 0.0 (underflow), genome-wide hit, NA, and normal rows.
+    rows = [
+        _sumstats_row("1", "100000", "0", beta="2.4", se="0.05", t_stat="48.0"),
+        _sumstats_row("chr2", "200000", "1.2e-9", beta="1.2", se="0.18", t_stat="6.6"),
+        _sumstats_row("22", "300000", "NA", beta="0.0", se="NA", t_stat="NA"),
+    ]
     for idx in range(count):
         chrom = str((idx % 22) + 1)
         pos = str(500_000 + idx * 10_000)
         p_val = min(1.0, (idx + 1) / float(count + 2))
-        rows.append(
-            {
-                "#CHROM": chrom,
-                "POS": pos,
-                "ID": f"{chrom}:{pos}:A:T",
-                "REF": "A",
-                "ALT": "T",
-                "A1": "T",
-                "OBS_CT": "25",
-                "BETA": "0.1",
-                "SE": "0.2",
-                "T_STAT": "0.5",
-                "P": f"{p_val:.6g}",
-            }
-        )
+        rows.append(_sumstats_row(chrom, pos, f"{p_val:.6g}"))
     return rows
 
 
@@ -380,7 +350,7 @@ def test_collect_streams_top_100_preserves_zero_p_and_writes_summary_and_provena
     assert len(top_hits) == 100
     assert top_hits[0]["ID"] == "1:100000:A:G"
     assert float(top_hits[0]["P"]) == 0.0
-    assert top_hits[1]["ID"] == "2:200000:C:T"
+    assert top_hits[1]["ID"] == "2:200000:A:G"
     # Verify monotonic non-decreasing p-values
     p_values = [float(r["P"]) for r in top_hits]
     assert p_values == sorted(p_values)
@@ -517,9 +487,18 @@ def test_nextflow_config_and_main_nf_hardening_invariants():
     assert "cp qc/metrics.*" not in nf_text
 
 
+def _deterministic_calls(variant_idx: int, sample_count: int) -> list[str]:
+    """Deterministic Hardy-Weinberg-balanced genotype pattern without PRNGs."""
+    gts = ("0/0", "0/1", "0/1", "1/1")
+    return [
+        gts[(variant_idx * 7 + s_idx * 5 + (variant_idx * s_idx) // 3) % len(gts)]
+        for s_idx in range(sample_count)
+    ]
+
+
 def _write_synthetic_grch38_vcf(path: Path, samples: list[str], n_variants: int = 120) -> None:
     """Create a deterministic GRCh38 VCF with chrUn contigs, long indels, and _ sample IDs."""
-    rng = random.Random(20261215)
+    n_samples = len(samples)
     lines = [
         "##fileformat=VCFv4.2",
         "##contig=<ID=chr1,length=248956422>",
@@ -529,24 +508,32 @@ def _write_synthetic_grch38_vcf(path: Path, samples: list[str], n_variants: int 
         '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join(samples),
     ]
-    gts = ("0/0", "0/1", "1/1")
     half = n_variants // 2
     for idx in range(half):
         pos = 100_000 + idx * 750_000
-        calls = [rng.choice(gts) for _ in samples]
+        calls = _deterministic_calls(idx, n_samples)
         lines.append(f"chr1\t{pos}\t.\tA\tG\t99\tPASS\t.\tGT\t" + "\t".join(calls))
     # Duplicate site + two >100bp indels on chr1 before chr2 (sorted like tabix pVCF).
-    lines.append("chr1\t100000\t.\tA\tG\t99\tPASS\t.\tGT\t" + "\t".join(rng.choice(gts) for _ in samples))
+    lines.append(
+        "chr1\t100000\t.\tA\tG\t99\tPASS\t.\tGT\t"
+        + "\t".join(_deterministic_calls(999, n_samples))
+    )
     long_alt = "A" + ("CG" * 60)
     lines.append(
-        "chr1\t99000000\t.\tA\t" + long_alt + "\t99\tPASS\t.\tGT\t" + "\t".join(rng.choice(gts) for _ in samples)
+        "chr1\t99000000\t.\tA\t"
+        + long_alt
+        + "\t99\tPASS\t.\tGT\t"
+        + "\t".join(_deterministic_calls(1001, n_samples))
     )
     lines.append(
-        "chr1\t99500000\t.\tA\t" + long_alt + "T\t99\tPASS\t.\tGT\t" + "\t".join(rng.choice(gts) for _ in samples)
+        "chr1\t99500000\t.\tA\t"
+        + long_alt
+        + "T\t99\tPASS\t.\tGT\t"
+        + "\t".join(_deterministic_calls(1002, n_samples))
     )
     for idx in range(half, n_variants):
         pos = 100_000 + (idx - half) * 750_000
-        calls = [rng.choice(gts) for _ in samples]
+        calls = _deterministic_calls(idx, n_samples)
         lines.append(f"chr2\t{pos}\t.\tA\tG\t99\tPASS\t.\tGT\t" + "\t".join(calls))
     lines.append(
         "chrUn_KI270442v1\t1000\t.\tC\tT\t99\tPASS\t.\tGT\t" + "\t".join("0/1" for _ in samples)
@@ -559,6 +546,7 @@ def _write_synthetic_grch38_vcf(path: Path, samples: list[str], n_variants: int 
 
 @pytest.mark.skipif(not HAS_PLINK2, reason="plink2 binary not installed locally")
 def test_synthetic_25_sample_grch38_plink2_end_to_end(tmp_path):
+    assert PLINK2_BIN is not None
     samples = _sample_ids(25, prefix="BGSI_")
     vcf_path = tmp_path / "synthetic_grch38.vcf"
     _write_synthetic_grch38_vcf(vcf_path, samples)
@@ -579,7 +567,7 @@ def test_synthetic_25_sample_grch38_plink2_end_to_end(tmp_path):
     assoc_dir.mkdir()
 
     def run_plink2(*args: str) -> None:
-        proc = subprocess.run(["plink2", *args], capture_output=True, text=True)
+        proc = subprocess.run([PLINK2_BIN, *args], capture_output=True, text=True)
         assert proc.returncode == 0, f"plink2 failed: {proc.stderr}\n{proc.stdout}"
 
     run_plink2(
