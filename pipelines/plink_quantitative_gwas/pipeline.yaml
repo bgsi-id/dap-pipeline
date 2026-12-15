@@ -1,24 +1,26 @@
 schema_version: "1.0"
 id: plink-quantitative-gwas
 name: GWAS (PLINK2) — quantitative traits
-version: 0.1.0
+version: 0.2.0
 description: >-
-  Validate a numeric phenotype, perform genotype and sample QC, remove close
-  relatives, derive ancestry PCs, and run linear association with PLINK2.
+  Validate a numeric phenotype against a governed cohort pack, perform autosomal
+  genotype and sample QC, remove close relatives via KING, derive ancestry PCs,
+  run linear association with PLINK2, and generate GWAS plots.
 engine: nextflow
 engine_version: 26.04.6
 workflow_type: NFL
 workflow_type_version: DSL2
 entrypoint: main.nf
-tags: [nextflow, plink2, gwas, quantitative-trait, development, qc]
+tags: [nextflow, plink2, gwas, quantitative-trait, cohort, qc]
 estimate: "20-80 CPU·h for 500-2000 samples"
 token_estimate: 40
 execution:
   preferred_location: alor
   resource_profile: standard
 data_input:
-  contract: dap-pack-manifest/v1
+  contract: dap-pack-manifest/v2
   accepted_pack_kinds: [cohort]
+  named_packs: [cohort]
   required_assets:
     - role: pvcf
       scope: release
@@ -29,7 +31,7 @@ data_input:
   file_inputs:
     - id: phenotype_file
       label: Phenotype file
-      description: Select the project file containing one quantitative value for each sample.
+      description: Select a project file (.phen, .tsv, or .csv) containing one numeric phenotype value per sample.
       parameter: phenotype_uri
       required: true
       extensions: [.phen, .tsv, .csv]
@@ -37,13 +39,8 @@ parameters:
   - name: cohort_id
     type: string
     required: true
+    format: identifier
     label: Analysis identifier
-  - name: genotype_format
-    type: enum
-    required: true
-    default: vcf
-    values: [vcf, bgen]
-    label: Genotype format
   - name: phenotype_column
     type: string
     required: true
@@ -53,8 +50,34 @@ parameters:
     required: false
     default: IID
     label: Sample ID column
+  - name: n_pcs
+    type: integer
+    required: false
+    default: 10
+    minimum: 1
+    maximum: 50
+    label: Principal components
+    description: Maximum ancestry PCs included as covariates; automatically capped for small cohorts.
+  - name: min_maf
+    type: number
+    required: false
+    default: 0.01
+    minimum: 0
+    maximum: 0.5
+    label: Minimum minor allele frequency
+  - name: min_mac
+    type: integer
+    required: false
+    default: 5
+    minimum: 1
+    label: Minimum minor allele count
+    description: Lower values (e.g. 3-5) avoid dropping all variants in small clinical cohorts (20-100 samples).
 outputs:
   - {name: summary_statistics, path: "results/*.sumstats.tsv", media_type: text/tab-separated-values}
   - {name: top_hits, path: "results/*.top-hits.tsv", media_type: text/tab-separated-values}
+  - {name: manhattan, path: "results/*.manhattan.png", media_type: image/png}
+  - {name: qq, path: "results/*.qq.png", media_type: image/png}
+  - {name: report, path: "results/*.summary.json", media_type: application/json}
+  - {name: phenotype_metrics, path: "results/*.phenotype-metrics.tsv", media_type: text/tab-separated-values}
   - {name: principal_components, path: "results/*.pcs.tsv", media_type: text/tab-separated-values}
-  - {name: provenance, path: "results/*.provenance.tsv", media_type: text/tab-separated-values}
+  - {name: provenance, path: "results/*.provenance.json", media_type: application/json}
