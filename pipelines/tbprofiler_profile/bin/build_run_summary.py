@@ -70,6 +70,7 @@ def build_summary(meta: dict[str, Any], results_dir: Path) -> dict[str, Any]:
     return {
         "pipeline": "tbprofiler-profile",
         "batch_id": meta["batch_id"],
+        "input_mode": str(meta.get("input_mode") or "pack_manifest"),
         "tbprofiler_version_profile": meta["version_profile"],
         "platform": meta["platform"],
         "tbprofiler_version": tbprofiler_version,

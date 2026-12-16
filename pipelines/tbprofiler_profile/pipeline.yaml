@@ -1,10 +1,11 @@
 schema_version: "1.0"
 id: tbprofiler-profile
 name: TB-Profiler resistance and lineage profiling
-version: 0.2.0
+version: 0.3.0
 description: >-
   Detect Mycobacterium tuberculosis drug resistance and lineage from
   Illumina short-read or Oxford Nanopore (ONT) / PacBio long-read WGS FASTQ
+  (from either a governed dataset/cohort pack or uploaded project FASTQ files)
   using TB-Profiler, with selectable latest (v7.0.1 WHO v3 catalogue + batch
   collate) or legacy (v3.0.8) engine versions.
 engine: nextflow
@@ -29,6 +30,7 @@ inputs:
     required: false
 data_input:
   contract: dap-pack-manifest/v1
+  allow_project_files_only: true
   accepted_pack_kinds: [dataset, cohort]
   required_assets:
     - role: fastq_r1
@@ -37,6 +39,24 @@ data_input:
     - role: fastq_r2
       scope: sample
       required: false
+  file_inputs:
+    - id: reads_r1
+      label: Forward / ONT FASTQ (R1)
+      description: >-
+        Required when running directly on uploaded project files without a
+        governed dataset pack. Select the forward Illumina read (R1) or the
+        single-end Oxford Nanopore (ONT) / PacBio FASTQ file.
+      parameter: reads_r1_uri
+      required: true
+      extensions: [.fastq.gz, .fq.gz, .fastq, .fq]
+    - id: reads_r2
+      label: Reverse FASTQ (R2, Illumina paired-end only)
+      description: >-
+        Optional reverse read file for paired-end Illumina WGS runs. Leave
+        blank for single-end Illumina, ONT Nanopore, or PacBio runs.
+      parameter: reads_r2_uri
+      required: false
+      extensions: [.fastq.gz, .fq.gz, .fastq, .fq]
 parameters:
   - name: batch_id
     label: Batch ID
@@ -44,6 +64,14 @@ parameters:
     type: string
     format: identifier
     required: true
+  - name: sample_name
+    label: Sample name (optional, uploaded FASTQ mode)
+    description: >-
+      Optional sample identifier used when running directly on uploaded project
+      FASTQ files. If omitted, derived automatically from the R1 filename.
+    type: string
+    format: identifier
+    required: false
   - name: tbprofiler_version
     label: TB-Profiler version
     description: >-

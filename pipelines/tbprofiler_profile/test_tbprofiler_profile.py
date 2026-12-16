@@ -32,16 +32,29 @@ def test_pipeline_descriptor_contract():
     descriptor = yaml.safe_load(PIPELINE_YAML.read_text(encoding="utf-8"))
 
     assert descriptor["id"] == "tbprofiler-profile"
-    assert descriptor["version"] == "0.2.0"
+    assert descriptor["version"] == "0.3.0"
     assert descriptor["engine"] == "nextflow"
     assert descriptor["entrypoint"] == "main.nf"
     assert descriptor["execution"]["compute_profiles"] == ["standard", "high-memory"]
     assert descriptor["data_input"]["contract"] == "dap-pack-manifest/v1"
+    assert descriptor["data_input"]["allow_project_files_only"] is True
+
+    file_inputs = {item["id"]: item for item in descriptor["data_input"]["file_inputs"]}
+    assert file_inputs["reads_r1"]["parameter"] == "reads_r1_uri"
+    assert file_inputs["reads_r1"]["required"] is True
+    assert file_inputs["reads_r1"]["extensions"] == [".fastq.gz", ".fq.gz", ".fastq", ".fq"]
+    assert file_inputs["reads_r2"]["parameter"] == "reads_r2_uri"
+    assert file_inputs["reads_r2"]["required"] is False
+    assert file_inputs["reads_r2"]["extensions"] == [".fastq.gz", ".fq.gz", ".fastq", ".fq"]
 
     params = {item["name"]: item for item in descriptor["parameters"]}
     assert params["batch_id"]["type"] == "string"
     assert params["batch_id"]["format"] == "identifier"
     assert params["batch_id"]["required"] is True
+
+    assert params["sample_name"]["type"] == "string"
+    assert params["sample_name"]["format"] == "identifier"
+    assert params["sample_name"]["required"] is False
 
     assert params["tbprofiler_version"]["type"] == "select"
     assert params["tbprofiler_version"]["options"] == ["latest", "legacy"]
@@ -111,6 +124,14 @@ def test_main_nf_supports_dual_version_platform_efficiency_and_collate():
     assert "def resolve_version_profile(" in nf_text
     assert "def resolve_platform(" in nf_text
     assert "def selected_tbprofiler_image(" in nf_text
+    assert "def resolve_input_records(" in nf_text
+    assert "def derive_sample_name_from_uri(" in nf_text
+    assert "params.reads_r1_uri = null" in nf_text
+    assert "params.reads_r2_uri = null" in nf_text
+    assert "params.sample_name = null" in nf_text
+    assert "Supply either dap_input_manifest or reads_r1_uri, not both" in nf_text
+    assert "Either dap_input_manifest or reads_r1_uri is required" in nf_text
+    assert "reads_r2_uri requires reads_r1_uri" in nf_text
     assert "container { selected_tbprofiler_image(version_profile) }" in nf_text
     assert "versionProfile == 'legacy' && plat == 'pacbio'" in nf_text
     assert "platform in ['nanopore', 'pacbio']" in nf_text
@@ -197,6 +218,7 @@ def test_build_run_summary_extracts_v7_latest_metadata_and_sorts_samples(tmp_pat
 
     meta = {
         "batch_id": "tb-batch-2026",
+        "input_mode": "project_files",
         "version_profile": "latest",
         "platform": "nanopore",
         "collated": True,
@@ -217,6 +239,7 @@ def test_build_run_summary_extracts_v7_latest_metadata_and_sorts_samples(tmp_pat
     report = json.loads(out_file.read_text(encoding="utf-8"))
     assert report["pipeline"] == "tbprofiler-profile"
     assert report["batch_id"] == "tb-batch-2026"
+    assert report["input_mode"] == "project_files"
     assert report["tbprofiler_version_profile"] == "latest"
     assert report["platform"] == "nanopore"
     assert report["tbprofiler_version"] == "7.0.1"
@@ -266,6 +289,7 @@ def test_build_run_summary_extracts_v3_legacy_metadata(tmp_path):
     report = summary_mod.build_summary(meta, results_dir)
 
     assert report["tbprofiler_version_profile"] == "legacy"
+    assert report["input_mode"] == "pack_manifest"
     assert report["tbprofiler_version"] == "3.0.8"
     assert report["db_version"] == {"name": "tbdb", "commit": "a2a234b"}
     assert report["collated"] is False
@@ -290,3 +314,5 @@ def test_readme_documents_dual_versions_platforms_and_collate():
     assert "nanopore" in readme.lower()
     assert "bam/*.bam.bai" in readme
     assert "sample_map" in readme
+    assert "reads_r1_uri" in readme
+    assert "reads_r2_uri" in readme
