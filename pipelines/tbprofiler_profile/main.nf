@@ -14,6 +14,9 @@ nextflow.enable.dsl = 2
 
 params.dap_input_manifest = null
 params.dap_output_uri = null
+params.reads_r1_uri = null
+params.reads_r2_uri = null
+params.sample_name = null
 params.batch_id = null
 params.tbprofiler_version = 'latest'
 params.platform = 'illumina'
@@ -187,11 +190,87 @@ def assign_sample_labels(List records) {
 }
 
 
-def encode_summary_meta(String batch_id, String version_profile, String platform, List sample_records, List collated_files) {
+def normalize_input_uri(def value, String label) {
+    def text = value?.toString()?.trim()
+    if (!text) {
+        return null
+    }
+    if (text.find(/[\x00-\x1f\x7f]/) != null) {
+        error "${label} must not contain control characters"
+    }
+    if (text.split('/').any { seg -> seg == '..' }) {
+        error "${label} must not contain parent-directory segments"
+    }
+    return text
+}
+
+
+def derive_sample_name_from_uri(String uri) {
+    def tokens = uri.tokenize('/')
+    if (!tokens) {
+        return null
+    }
+    def baseName = tokens.last()
+    def stripped = baseName
+        .replaceFirst(/(?i)(\.fastq|\.fq)(\.gz)?$/, '')
+        .replaceFirst(/(?i)(?:_R?1(?:_001)?)$/, '')
+    return sanitize_sample_label(stripped)
+}
+
+
+def resolve_input_records(String batchId) {
+    def manifestPath = params.dap_input_manifest?.toString()?.trim()
+    def r1Uri = normalize_input_uri(params.reads_r1_uri, 'reads_r1_uri')
+    def r2Uri = normalize_input_uri(params.reads_r2_uri, 'reads_r2_uri')
+
+    if (manifestPath && (r1Uri || r2Uri)) {
+        error 'Supply either dap_input_manifest or reads_r1_uri, not both'
+    }
+    if (!manifestPath && !r1Uri) {
+        if (r2Uri) {
+            error 'reads_r2_uri requires reads_r1_uri'
+        }
+        error 'Either dap_input_manifest or reads_r1_uri is required'
+    }
+
+    if (manifestPath) {
+        def resolved = new groovy.json.JsonSlurper().parse(file(manifestPath).toFile())
+        if (resolved.schema != 'urn:bgsi:dap:resolved-inputs:1' || !(resolved.samples instanceof List)) {
+            error 'dap_input_manifest must use resolved-inputs v1 with a samples list'
+        }
+        def rawRecords = resolved.samples.collect { sample_from_asset(it) }
+        if (!rawRecords) {
+            error 'No input samples were resolved'
+        }
+        return [input_mode: 'pack_manifest', raw_records: rawRecords]
+    }
+
+    def explicitSample = params.sample_name?.toString()?.trim()
+    def sampleId = explicitSample
+        ? safe_component(explicitSample, 'sample_name')
+        : (derive_sample_name_from_uri(r1Uri) ?: batchId)
+    return [
+        input_mode: 'project_files',
+        raw_records: [
+            [
+                sample_id: sampleId,
+                preferred_label: sampleId,
+                reads_r1_uri: r1Uri,
+                reads_r1_sha256: null,
+                reads_r2_uri: r2Uri ?: null,
+                reads_r2_sha256: null,
+            ]
+        ],
+    ]
+}
+
+
+def encode_summary_meta(String batch_id, String version_profile, String platform, String input_mode, List sample_records, List collated_files) {
     def payload = [
         batch_id: batch_id,
         version_profile: version_profile,
         platform: platform,
+        input_mode: input_mode,
         collated: version_profile == 'latest',
         collated_files: collated_files,
         sample_records: sample_records,
@@ -307,6 +386,7 @@ process COLLECT_RUN_SUMMARY {
     val batch_id
     val version_profile
     val platform
+    val input_mode
     val sample_records
     path result_jsons, stageAs: 'input_results/*'
     path summary_script
@@ -322,7 +402,7 @@ process COLLECT_RUN_SUMMARY {
     def expected_collated = version_profile == 'latest'
         ? ['results/tbprofiler.csv', 'results/tbprofiler.txt', 'results/tbprofiler.variants.csv', 'results/tbprofiler.variants.txt']
         : []
-    def encoded_meta = encode_summary_meta(batch_id, version_profile, platform, sample_records, expected_collated)
+    def encoded_meta = encode_summary_meta(batch_id, version_profile, platform, input_mode, sample_records, expected_collated)
     def collate_cmd = version_profile == 'latest'
         ? """
     TB_TMP="\$(mktemp -d "\${TMPDIR:-/tmp}/tbprofiler-collate.XXXXXX")"
@@ -355,7 +435,7 @@ process COLLECT_RUN_SUMMARY {
     def expected_collated = version_profile == 'latest'
         ? ['results/tbprofiler.csv', 'results/tbprofiler.txt', 'results/tbprofiler.variants.csv', 'results/tbprofiler.variants.txt']
         : []
-    def encoded_meta = encode_summary_meta(batch_id, version_profile, platform, sample_records, expected_collated)
+    def encoded_meta = encode_summary_meta(batch_id, version_profile, platform, input_mode, sample_records, expected_collated)
     def stub_collate = version_profile == 'latest'
         ? """
     printf 'sample\\tdrtype\\n' > results/tbprofiler.txt
@@ -377,19 +457,15 @@ process COLLECT_RUN_SUMMARY {
 
 
 workflow {
-    if (!params.dap_input_manifest) error 'dap_input_manifest is required'
     normalize_output_uri(params.dap_output_uri)
     def batchId = safe_component(params.batch_id, 'batch_id')
     def versionProfile = resolve_version_profile(params.tbprofiler_version)
     def platform = resolve_platform(params.platform, versionProfile)
     selected_tbprofiler_image(versionProfile)
 
-    def resolved = new groovy.json.JsonSlurper().parse(file(params.dap_input_manifest).toFile())
-    if (resolved.schema != 'urn:bgsi:dap:resolved-inputs:1' || !(resolved.samples instanceof List)) {
-        error 'dap_input_manifest must use resolved-inputs v1 with a samples list'
-    }
-    def rawRecords = resolved.samples.collect { sample_from_asset(it) }
-    if (!rawRecords) error 'No input samples were resolved'
+    def resolvedInput = resolve_input_records(batchId)
+    def inputMode = resolvedInput.input_mode
+    def rawRecords = resolvedInput.raw_records
 
     def sampleIds = rawRecords.collect { it.sample_id }
     if (sampleIds.any { !it } || sampleIds.toSet().size() != sampleIds.size()) {
@@ -432,5 +508,5 @@ workflow {
         .collect()
     summary_script = file("${projectDir}/bin/build_run_summary.py", checkIfExists: true)
 
-    COLLECT_RUN_SUMMARY(batchId, versionProfile, platform, summary_records, result_json_files, summary_script)
+    COLLECT_RUN_SUMMARY(batchId, versionProfile, platform, inputMode, summary_records, result_json_files, summary_script)
 }

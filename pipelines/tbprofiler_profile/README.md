@@ -70,10 +70,20 @@ outputs.
 
 ## Inputs
 
-The normal `dap-runtime` input is `urn:bgsi:dap:resolved-inputs:1`: one or
-more governed samples. Each sample requires a `fastq_r1` asset; `fastq_r2` is
-optional and used for paired-end Illumina sequencing. Example user-visible
-parameters are in `params.example.json`.
+This pipeline supports two mutually exclusive input modes:
+
+1. **Governed dataset / cohort pack (`dap_input_manifest`):**
+   `urn:bgsi:dap:resolved-inputs:1` containing one or more governed samples.
+   Each sample requires a `fastq_r1` asset; `fastq_r2` is optional and used
+   for paired-end Illumina sequencing.
+2. **Uploaded project FASTQ files (`reads_r1_uri` + optional `reads_r2_uri`):**
+   Hospital hubs (e.g. RSPI Sulianti Saroso for single-end ONT Nanopore or
+   RSUP Persahabatan for paired-end Illumina) can launch TB-Profiler directly
+   on FASTQ files uploaded into their DAP project storage without requiring a
+   BGSi dataset pack or visa. Set `sample_name` optionally; otherwise the
+   sample label is derived automatically from the `reads_r1_uri` filename stem.
+
+Example user-visible parameters are in `params.example.json`.
 
 ## Outputs
 
