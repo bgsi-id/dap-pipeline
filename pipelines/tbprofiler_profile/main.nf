@@ -3,8 +3,10 @@ nextflow.enable.dsl = 2
 /*
  * TB-Profiler resistance and lineage profiling
  *
- * governed WGS FASTQ (paired- or single-end) -> tb-profiler profile
+ * governed WGS FASTQ (Illumina paired/single-end, or ONT Nanopore / PacBio single-end)
+ *   -> tb-profiler profile (selectable latest v7.0.1 WHO v3 or legacy v3.0.8)
  *   -> BAM (+ BAI) + VCF + resistance/lineage JSON, CSV, and TXT summaries
+ *   -> batch collate (latest) + deterministic results/run.json
  *
  * All object-store inputs and published outputs are handled by Nextflow.
  * Processes do not invoke an object-store CLI.
@@ -13,6 +15,38 @@ nextflow.enable.dsl = 2
 params.dap_input_manifest = null
 params.dap_output_uri = null
 params.batch_id = null
+params.tbprofiler_version = 'latest'
+params.platform = 'illumina'
+
+
+def resolve_version_profile(def value) {
+    def profile = (value == null ? 'latest' : value.toString().trim().toLowerCase()) ?: 'latest'
+    if (!(profile in ['latest', 'legacy'])) {
+        error "tbprofiler_version must be 'latest' or 'legacy' (got '${value}')"
+    }
+    return profile
+}
+
+
+def resolve_platform(def value, String versionProfile) {
+    def plat = (value == null ? 'illumina' : value.toString().trim().toLowerCase()) ?: 'illumina'
+    if (!(plat in ['illumina', 'nanopore', 'pacbio'])) {
+        error "platform must be 'illumina', 'nanopore', or 'pacbio' (got '${value}')"
+    }
+    if (versionProfile == 'legacy' && plat == 'pacbio') {
+        error "platform 'pacbio' requires tbprofiler_version 'latest' (legacy v3.0.8 supports 'illumina' and 'nanopore' only)"
+    }
+    return plat
+}
+
+
+def selected_tbprofiler_image(String versionProfile) {
+    def image = versionProfile == 'legacy' ? params.tbprofiler_legacy_image : params.tbprofiler_image
+    if (!image?.toString()?.trim()) {
+        error "Container image for tbprofiler_version '${versionProfile}' is not configured"
+    }
+    return image.toString().trim()
+}
 
 
 def normalize_output_uri(def value) {
@@ -153,29 +187,29 @@ def assign_sample_labels(List records) {
 }
 
 
-def encode_run_summary(String batch_id, List sample_records) {
-    def ordered = sample_records.sort(false) { a, b -> a.sample_label <=> b.sample_label }
+def encode_summary_meta(String batch_id, String version_profile, String platform, List sample_records, List collated_files) {
     def payload = [
-        pipeline: 'tbprofiler-profile',
         batch_id: batch_id,
-        samples: ordered.collect { rec -> rec.sample_label },
-        sample_map: ordered.collectEntries { rec -> [(rec.sample_label): rec.sample_id] },
+        version_profile: version_profile,
+        platform: platform,
+        collated: version_profile == 'latest',
+        collated_files: collated_files,
+        sample_records: sample_records,
     ]
-    def summaryJson = groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson(payload)) + '\n'
-    return summaryJson.bytes.encodeBase64().toString()
+    return groovy.json.JsonOutput.toJson(payload).bytes.encodeBase64().toString()
 }
 
 
 process TBPROFILER_PROFILE {
-    tag "${sample_label}"
-    container params.tbprofiler_image
+    tag "${sample_label} (${version_profile}/${platform})"
+    container { selected_tbprofiler_image(version_profile) }
     cpus 4
     memory { 12.GB * task.attempt }
     time '4h'
     publishDir "${normalize_output_uri(params.dap_output_uri)}/results/${sample_label}", mode: 'copy', overwrite: true, failOnError: true
 
     input:
-    tuple val(sample_id), val(sample_label), path(reads_r1, stageAs: 'input_r1/*'), val(reads_r1_sha256), path(reads_r2, stageAs: 'input_r2/*'), val(reads_r2_sha256), val(single_end)
+    tuple val(sample_id), val(sample_label), path(reads_r1, stageAs: 'input_r1/*'), val(reads_r1_sha256), path(reads_r2, stageAs: 'input_r2/*'), val(reads_r2_sha256), val(single_end), val(version_profile), val(platform)
 
     output:
     tuple val(sample_id), val(sample_label), path('bam/*.bam'), emit: bam
@@ -189,16 +223,55 @@ process TBPROFILER_PROFILE {
     def input_reads = single_end ? "--read1 '${reads_r1}'" : "--read1 '${reads_r1}' --read2 '${reads_r2}'"
     def verify_r1 = reads_r1_sha256 ? "printf '%s  %s\\n' '${reads_r1_sha256}' '${reads_r1}' | sha256sum -c -" : 'true'
     def verify_r2 = (!single_end && reads_r2_sha256) ? "printf '%s  %s\\n' '${reads_r2_sha256}' '${reads_r2}' | sha256sum -c -" : 'true'
+    def ram_gb = Math.max(2, (task.memory ? task.memory.toGiga() : 12) - 2)
+    def run_cmd = version_profile == 'latest'
+        ? """
+    TB_TMP="\$(mktemp -d "\${TMPDIR:-/tmp}/tbprofiler.XXXXXX")"
+    trap 'rm -rf "\${TB_TMP}" profile.log' EXIT
+    if ! tb-profiler profile \\
+      ${input_reads} \\
+      --platform '${platform}' \\
+      --prefix '${sample_label}' \\
+      --threads ${task.cpus} \\
+      --ram ${ram_gb} \\
+      --temp "\${TB_TMP}" \\
+      --csv \\
+      --txt > profile.log 2>&1; then
+      cat profile.log >&2
+      if grep -q "Delly failed, skipping" profile.log; then
+        echo "WARNING: delly could not estimate library parameters for ${sample_label}; retrying once with --no_delly" >&2
+        rm -rf "\${TB_TMP:?}"/* bam vcf results
+        tb-profiler profile \\
+          ${input_reads} \\
+          --platform '${platform}' \\
+          --no_delly \\
+          --prefix '${sample_label}' \\
+          --threads ${task.cpus} \\
+          --ram ${ram_gb} \\
+          --temp "\${TB_TMP}" \\
+          --csv \\
+          --txt
+      else
+        exit 1
+      fi
+    else
+      cat profile.log
+    fi
+        """.stripIndent()
+        : """
+    tb-profiler profile \\
+      ${input_reads} \\
+      --platform '${platform}' \\
+      --prefix '${sample_label}' \\
+      --threads ${task.cpus} \\
+      --csv \\
+      --txt
+        """.stripIndent()
     """
     set -euo pipefail
     ${verify_r1}
     ${verify_r2}
-    tb-profiler profile \
-      ${input_reads} \
-      --prefix '${sample_label}' \
-      --threads ${task.cpus} \
-      --csv \
-      --txt
+    ${run_cmd}
     for bam_file in bam/*.bam; do
       [ -e "\${bam_file}" ] || continue
       if [ ! -f "\${bam_file}.bai" ]; then
@@ -208,11 +281,15 @@ process TBPROFILER_PROFILE {
     """
 
     stub:
+    def stub_json = version_profile == 'latest'
+        ? "{\"id\":\"${sample_label}\",\"drtype\":\"Susceptible\",\"main_lineage\":\"lineage2\",\"sub_lineage\":\"lineage2.2.1\",\"pipeline\":{\"software_version\":\"7.0.1\",\"db_version\":{\"name\":\"who_v3\"}}}"
+        : "{\"id\":\"${sample_label}\",\"drtype\":\"Susceptible\",\"main_lin\":\"lineage2\",\"sublin\":\"lineage2.2.1\",\"tbprofiler_version\":\"3.0.8\",\"db_version\":{\"name\":\"tbdb\"}}"
+    def stub_vcf = version_profile == 'latest' ? "vcf/${sample_label}.vcf.gz" : "vcf/${sample_label}.targets.csq.vcf.gz"
     """
     set -euo pipefail
     mkdir -p bam vcf results
-    touch 'bam/${sample_label}.bam' 'bam/${sample_label}.bam.bai' 'vcf/${sample_label}.targets.csq.vcf.gz'
-    printf '{"id":"%s"}\\n' '${sample_label}' > 'results/${sample_label}.results.json'
+    touch 'bam/${sample_label}.bam' 'bam/${sample_label}.bam.bai' '${stub_vcf}'
+    printf '%s\\n' '${stub_json}' > 'results/${sample_label}.results.json'
     printf 'sample,lineage\\n%s,lineage2\\n' '${sample_label}' > 'results/${sample_label}.results.csv'
     printf 'Sample: %s\\n' '${sample_label}' > 'results/${sample_label}.results.txt'
     """
@@ -220,32 +297,81 @@ process TBPROFILER_PROFILE {
 
 
 process COLLECT_RUN_SUMMARY {
-    container params.tbprofiler_image
+    tag "${batch_id} (${version_profile})"
+    container { selected_tbprofiler_image(version_profile) }
     cpus 1
-    memory '1 GB'
+    memory '2 GB'
     publishDir "${normalize_output_uri(params.dap_output_uri)}", mode: 'copy', overwrite: true, failOnError: true
 
     input:
     val batch_id
+    val version_profile
+    val platform
     val sample_records
+    path result_jsons, stageAs: 'input_results/*'
+    path summary_script
 
     output:
-    path 'results/run.json'
+    path 'results/run.json', emit: run_json
+    path 'results/tbprofiler.csv', optional: true, emit: collated_csv
+    path 'results/tbprofiler.txt', optional: true, emit: collated_txt
+    path 'results/tbprofiler.variants.csv', optional: true, emit: collated_variants_csv
+    path 'results/tbprofiler.variants.txt', optional: true, emit: collated_variants_txt
 
     script:
-    def encodedSummary = encode_run_summary(batch_id, sample_records)
+    def expected_collated = version_profile == 'latest'
+        ? ['results/tbprofiler.csv', 'results/tbprofiler.txt', 'results/tbprofiler.variants.csv', 'results/tbprofiler.variants.txt']
+        : []
+    def encoded_meta = encode_summary_meta(batch_id, version_profile, platform, sample_records, expected_collated)
+    def collate_cmd = version_profile == 'latest'
+        ? """
+    TB_TMP="\$(mktemp -d "\${TMPDIR:-/tmp}/tbprofiler-collate.XXXXXX")"
+    trap 'rm -rf "\${TB_TMP}"' EXIT
+    tb-profiler collate --prefix tbprofiler --dir input_results --format txt --temp "\${TB_TMP}"
+    tb-profiler collate --prefix tbprofiler --dir input_results --format csv --temp "\${TB_TMP}"
+    mv tbprofiler.txt results/tbprofiler.txt
+    mv tbprofiler.csv results/tbprofiler.csv
+    if [ -f tbprofiler.variants.txt ]; then
+      mv tbprofiler.variants.txt results/tbprofiler.variants.txt
+    fi
+    if [ -f tbprofiler.variants.csv ]; then
+      mv tbprofiler.variants.csv results/tbprofiler.variants.csv
+    fi
+    test -s results/tbprofiler.txt
+    test -s results/tbprofiler.csv
+        """.stripIndent()
+        : ''
     """
     set -euo pipefail
     mkdir -p results
-    printf '%s' '${encodedSummary}' | base64 -d > results/run.json
+    ${collate_cmd}
+    python3 '${summary_script}' \
+      --meta-b64 '${encoded_meta}' \
+      --results-dir input_results \
+      --output results/run.json
     """
 
     stub:
-    def encodedSummary = encode_run_summary(batch_id, sample_records)
+    def expected_collated = version_profile == 'latest'
+        ? ['results/tbprofiler.csv', 'results/tbprofiler.txt', 'results/tbprofiler.variants.csv', 'results/tbprofiler.variants.txt']
+        : []
+    def encoded_meta = encode_summary_meta(batch_id, version_profile, platform, sample_records, expected_collated)
+    def stub_collate = version_profile == 'latest'
+        ? """
+    printf 'sample\\tdrtype\\n' > results/tbprofiler.txt
+    printf 'sample,drtype\\n' > results/tbprofiler.csv
+    printf 'sample\\tvariant\\n' > results/tbprofiler.variants.txt
+    printf 'sample,variant\\n' > results/tbprofiler.variants.csv
+        """.stripIndent()
+        : ''
     """
     set -euo pipefail
     mkdir -p results
-    printf '%s' '${encodedSummary}' | base64 -d > results/run.json
+    ${stub_collate}
+    python3 '${summary_script}' \
+      --meta-b64 '${encoded_meta}' \
+      --results-dir input_results \
+      --output results/run.json
     """
 }
 
@@ -253,8 +379,10 @@ process COLLECT_RUN_SUMMARY {
 workflow {
     if (!params.dap_input_manifest) error 'dap_input_manifest is required'
     normalize_output_uri(params.dap_output_uri)
-    if (!params.tbprofiler_image) error 'tbprofiler_image is required'
     def batchId = safe_component(params.batch_id, 'batch_id')
+    def versionProfile = resolve_version_profile(params.tbprofiler_version)
+    def platform = resolve_platform(params.platform, versionProfile)
+    selected_tbprofiler_image(versionProfile)
 
     def resolved = new groovy.json.JsonSlurper().parse(file(params.dap_input_manifest).toFile())
     if (resolved.schema != 'urn:bgsi:dap:resolved-inputs:1' || !(resolved.samples instanceof List)) {
@@ -270,6 +398,13 @@ workflow {
 
     def records = assign_sample_labels(rawRecords)
 
+    if (platform in ['nanopore', 'pacbio']) {
+        def pairedInvalid = records.find { rec -> rec.reads_r2_uri }
+        if (pairedInvalid) {
+            error "Sample ${pairedInvalid.sample_label} supplies fastq_r2, which is not valid for single-end platform '${platform}'"
+        }
+    }
+
     sample_inputs = Channel.fromList(records).map { record ->
         def r1File = validate_staged_filename(file(record.reads_r1_uri, checkIfExists: true), "Sample ${record.sample_label} fastq_r1")
         def r2File = record.reads_r2_uri
@@ -283,6 +418,8 @@ workflow {
             r2File,
             record.reads_r2_sha256,
             !record.reads_r2_uri,
+            versionProfile,
+            platform,
         )
     }
 
@@ -290,5 +427,10 @@ workflow {
     summary_records = profiled.json
         .map { sample_id, sample_label, _json -> [sample_id: sample_id, sample_label: sample_label] }
         .collect(flat: false)
-    COLLECT_RUN_SUMMARY(batchId, summary_records)
+    result_json_files = profiled.json
+        .map { _sample_id, _sample_label, json_file -> json_file }
+        .collect()
+    summary_script = file("${projectDir}/bin/build_run_summary.py", checkIfExists: true)
+
+    COLLECT_RUN_SUMMARY(batchId, versionProfile, platform, summary_records, result_json_files, summary_script)
 }

@@ -1,16 +1,18 @@
 schema_version: "1.0"
 id: tbprofiler-profile
 name: TB-Profiler resistance and lineage profiling
-version: 0.1.0
+version: 0.2.0
 description: >-
   Detect Mycobacterium tuberculosis drug resistance and lineage from
-  paired- or single-end WGS FASTQ with TB-Profiler.
+  Illumina short-read or Oxford Nanopore (ONT) / PacBio long-read WGS FASTQ
+  using TB-Profiler, with selectable latest (v7.0.1 WHO v3 catalogue + batch
+  collate) or legacy (v3.0.8) engine versions.
 engine: nextflow
 engine_version: 26.04.6
 workflow_type: NFL
 workflow_type_version: DSL2
 entrypoint: main.nf
-tags: [nextflow, tuberculosis, tbprofiler, resistance, lineage, wgs]
+tags: [nextflow, tuberculosis, tbprofiler, resistance, lineage, wgs, illumina, nanopore]
 estimate: "Input-dependent; profiling scales horizontally by sample"
 token_estimate: 5
 execution:
@@ -18,11 +20,11 @@ execution:
   compute_profiles: [standard, high-memory]
 inputs:
   - role: fastq_r1
-    label: Forward (or single-end) WGS FASTQ
+    label: Forward (or single-end / ONT) WGS FASTQ
     parameter: reads_r1
     required: true
   - role: fastq_r2
-    label: Reverse WGS FASTQ (paired-end only)
+    label: Reverse WGS FASTQ (Illumina paired-end only)
     parameter: reads_r2
     required: false
 data_input:
@@ -37,9 +39,31 @@ data_input:
       required: false
 parameters:
   - name: batch_id
+    label: Batch ID
+    description: Identifier for this profiling batch (letters, digits, dot, underscore, or hyphen).
     type: string
     format: identifier
     required: true
+  - name: tbprofiler_version
+    label: TB-Profiler version
+    description: >-
+      Use latest (v7.0.1 with WHO v3 2026 drug-resistance catalogue, cohort
+      collate summary, and Illumina/Nanopore/PacBio support) or legacy (v3.0.8
+      with 2020 tbdb catalogue for retrospective reproducibility).
+    type: select
+    options: [latest, legacy]
+    default: latest
+    required: false
+  - name: platform
+    label: Sequencing platform
+    description: >-
+      Sequencing platform for input FASTQ reads (illumina for paired/single-end
+      short reads; nanopore for Oxford Nanopore ONT long reads; pacbio for
+      PacBio long reads, latest only).
+    type: select
+    options: [illumina, nanopore, pacbio]
+    default: illumina
+    required: false
 outputs:
   - {name: bam, path: "results/*/bam/*.bam", media_type: application/octet-stream}
   - {name: bam_index, path: "results/*/bam/*.bam.bai", media_type: application/octet-stream}
@@ -47,4 +71,8 @@ outputs:
   - {name: json, path: "results/*/results/*.json", media_type: application/json}
   - {name: csv, path: "results/*/results/*.csv", media_type: text/csv}
   - {name: txt, path: "results/*/results/*.txt", media_type: text/plain}
+  - {name: collated_csv, path: results/tbprofiler.csv, media_type: text/csv}
+  - {name: collated_txt, path: results/tbprofiler.txt, media_type: text/tab-separated-values}
+  - {name: collated_variants_csv, path: results/tbprofiler.variants.csv, media_type: text/csv}
+  - {name: collated_variants_txt, path: results/tbprofiler.variants.txt, media_type: text/tab-separated-values}
   - {name: run, path: results/run.json, media_type: application/json}
