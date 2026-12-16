@@ -3,3 +3,5 @@ work/
 **/params.private.json
 **/__pycache__/
 *.py[cod]
+.coverage
+coverage.xml
