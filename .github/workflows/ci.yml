@@ -126,6 +126,23 @@ jobs:
             fi
           done
 
+      - uses: actions/setup-python@v6
+        if: env.TRUSTED == 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Generate Python coverage report
+        if: env.TRUSTED == 'true'
+        run: |
+          set -euo pipefail
+          pip install --quiet pytest pytest-cov pyyaml httpx
+          python -m pytest -q --continue-on-collection-errors \
+            --ignore=pipelines/differentially_methylated_regions/tests/test_call_dmrs_container.py \
+            --cov=.github/scripts --cov=pipelines --cov-report=xml:coverage.xml \
+            .github/scripts/tests pipelines \
+            --deselect pipelines/variant_etl/test_variant_etl_control.py::test_load_variants_anti_join_idempotency \
+            --deselect pipelines/variant_etl/test_variant_etl_control.py::test_load_variants_failure_before_ledger_retry_does_not_duplicate || true
+
       # On pull requests the SonarQube PR plugin can leave the base branch empty,
       # so key/branch/base are passed explicitly. The base branch (dev) must
       # already have a branch analysis, which its first push run provides.
@@ -142,7 +159,6 @@ jobs:
           args: >
             -Dsonar.projectKey=${{ env.PROJECT_KEY }}
             -Dsonar.projectName=${{ env.PROJECT_KEY }}
-            -Dsonar.sources=.
             -Dsonar.projectVersion=${{ github.sha }}
             "-Dsonar.buildString=Commit ${{ github.sha }}"
             -Dsonar.qualitygate.wait=true
@@ -153,17 +169,28 @@ jobs:
         env:
           SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          PR_NUMBER: ${{ github.event.number }}
         run: |
           set -euo pipefail
           echo "::add-mask::${SONAR_HOST_URL}"
+          PR_PARAM=()
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${PR_NUMBER:-}" ]; then
+            PR_PARAM=(--data-urlencode "pullRequest=${PR_NUMBER}")
+          fi
           curl -sS --fail-with-body -u "${SONAR_TOKEN}:" --get \
             --data-urlencode "componentKeys=${PROJECT_KEY}" \
+            ${PR_PARAM[@]+"${PR_PARAM[@]}"} \
             --data-urlencode "ps=500" \
             "${SONAR_HOST_URL%/}/api/issues/search" -o sonarqube-results.json
           if ! jq -e '.issues | type == "array"' sonarqube-results.json >/dev/null; then
             echo "::error::SonarQube returned an empty or invalid issues report."
             exit 1
           fi
+          curl -sS -u "${SONAR_TOKEN}:" --get \
+            --data-urlencode "projectKey=${PROJECT_KEY}" \
+            ${PR_PARAM[@]+"${PR_PARAM[@]}"} \
+            "${SONAR_HOST_URL%/}/api/qualitygates/project_status" \
+            | jq -r '.projectStatus | "Quality Gate: \(.status)", (.conditions[]? | select(.status != "OK") | "  - \(.metricKey): actual=\(.actualValue) threshold=\(.errorThreshold) status=\(.status)")' || true
 
       - name: Upload SonarQube report artifact
         if: always() && env.TRUSTED == 'true'
