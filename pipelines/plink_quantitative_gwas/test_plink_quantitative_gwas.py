@@ -1,14 +1,17 @@
 """Unit and contract tests for the quantitative PLINK2 GWAS pipeline."""
 from __future__ import annotations
 
+import contextlib
 import csv
 import importlib.util
+import io
 import json
 import math
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import yaml
@@ -20,6 +23,42 @@ PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 HAS_MATPLOTLIB = importlib.util.find_spec("matplotlib") is not None
 PLINK2_BIN = shutil.which("plink2")
 HAS_PLINK2 = PLINK2_BIN is not None
+
+CHROM_COL = "#CHROM"
+PHENOTYPE_TSV = "phenotype.tsv"
+METRICS_TSV = "phenotype-metrics.tsv"
+KEEP_TXT = "keep.txt"
+PROVENANCE_JSON = "provenance.json"
+SUMMARY_JSON = "gwas_bmi_01.summary.json"
+IID_BMI_HEADER = "IID\tBMI"
+
+
+def _load_bin_module(path: Path, name: str):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+PREPARE_MOD = _load_bin_module(PREPARE_SCRIPT, "plink_qt_prepare_phenotype")
+COLLECT_MOD = _load_bin_module(COLLECT_SCRIPT, "plink_qt_collect_results")
+
+
+def _invoke_main(module, argv: list[str]) -> SimpleNamespace:
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+        try:
+            rc = module.main(argv)
+        except SystemExit as exc:
+            rc = exc.code if isinstance(exc.code, int) else 1
+    return SimpleNamespace(
+        returncode=int(rc),
+        stdout=stdout_buf.getvalue(),
+        stderr=stderr_buf.getvalue(),
+    )
 
 
 def _make_v2_manifest(samples: list[str], cohort_key: str = "cohort") -> dict:
@@ -56,7 +95,7 @@ def _run_prepare(
     sample_id_col: str = "IID",
     trait_col: str = "BMI",
     manifest: dict | None = None,
-) -> tuple[subprocess.CompletedProcess[str], Path]:
+) -> tuple[SimpleNamespace, Path]:
     pheno_path = tmp_path / filename
     pheno_path.write_bytes(pheno_text.encode("utf-8"))
     manifest_path = tmp_path / "resolved-inputs.json"
@@ -65,9 +104,7 @@ def _run_prepare(
         encoding="utf-8",
     )
     out_dir = tmp_path / "prepared"
-    cmd = [
-        sys.executable,
-        str(PREPARE_SCRIPT),
+    argv = [
         "--phenotypes",
         str(pheno_path),
         "--manifest",
@@ -81,7 +118,7 @@ def _run_prepare(
         "--out-dir",
         str(out_dir),
     ]
-    done = subprocess.run(cmd, capture_output=True, text=True)
+    done = _invoke_main(PREPARE_MOD, argv)
     return done, out_dir
 
 
@@ -111,23 +148,23 @@ def test_prepare_handles_space_delimited_phen_with_plink_header_and_underscores(
     )
 
     assert done.returncode == 0, done.stderr
-    pheno_lines = (out_dir / "phenotype.tsv").read_text(encoding="utf-8").splitlines()
+    pheno_lines = (out_dir / PHENOTYPE_TSV).read_text(encoding="utf-8").splitlines()
     assert pheno_lines[0] == "#FID\tIID\tPHENO1"
     assert len(pheno_lines) == 26
     assert pheno_lines[1] == "BGSI_0001\tBGSI_0001\t20"
 
-    keep_lines = (out_dir / "keep.txt").read_text(encoding="utf-8").splitlines()
+    keep_lines = (out_dir / KEEP_TXT).read_text(encoding="utf-8").splitlines()
     assert keep_lines[0] == "#FID\tIID"
     assert len(keep_lines) == 26
     assert keep_lines[1] == "BGSI_0001\tBGSI_0001"
 
-    metrics = _read_kv_tsv(out_dir / "phenotype-metrics.tsv")
+    metrics = _read_kv_tsv(out_dir / METRICS_TSV)
     assert metrics["cohort_samples"] == "25"
     assert metrics["samples_with_phenotype"] == "25"
     assert metrics["phenotype_missing_rows"] == "0"
     assert metrics["phenotype_unmatched_to_cohort"] == "0"
 
-    provenance = json.loads((out_dir / "provenance.json").read_text(encoding="utf-8"))
+    provenance = json.loads((out_dir / PROVENANCE_JSON).read_text(encoding="utf-8"))
     assert provenance["analysis_id"] == "gwas_bmi_01"
     assert provenance["manifest_sha256"] == "abc123def456"
     assert provenance["cohort"]["pack_id"] == "pack-001"
@@ -156,7 +193,7 @@ def test_prepare_handles_utf8_bom_semicolon_excel_crlf_and_plink_missing_minus_n
     )
 
     assert done.returncode == 0, done.stderr
-    rows = (out_dir / "phenotype.tsv").read_text(encoding="utf-8").splitlines()[1:]
+    rows = (out_dir / PHENOTYPE_TSV).read_text(encoding="utf-8").splitlines()[1:]
     parsed = {line.split("\t")[1]: float(line.split("\t")[2]) for line in rows}
     assert "BGSI_0001" not in parsed  # -9 skipped
     assert "BGSI_0002" not in parsed  # NA skipped
@@ -164,7 +201,7 @@ def test_prepare_handles_utf8_bom_semicolon_excel_crlf_and_plink_missing_minus_n
     assert parsed["BGSI_0004"] == pytest.approx(-9.12)
     assert len(parsed) == 24
 
-    metrics = _read_kv_tsv(out_dir / "phenotype-metrics.tsv")
+    metrics = _read_kv_tsv(out_dir / METRICS_TSV)
     assert metrics["phenotype_missing_rows"] == "2"
     assert metrics["samples_with_phenotype"] == "24"
 
@@ -179,10 +216,10 @@ def test_prepare_intersects_with_approved_cohort_and_excludes_outsiders(tmp_path
     done, out_dir = _run_prepare(tmp_path, "\n".join(lines) + "\n", cohort, filename="bmi.csv")
 
     assert done.returncode == 0, done.stderr
-    keep_text = (out_dir / "keep.txt").read_text(encoding="utf-8")
+    keep_text = (out_dir / KEEP_TXT).read_text(encoding="utf-8")
     for sid in outsiders:
         assert sid not in keep_text
-    metrics = _read_kv_tsv(out_dir / "phenotype-metrics.tsv")
+    metrics = _read_kv_tsv(out_dir / METRICS_TSV)
     assert metrics["samples_with_phenotype"] == "22"
     assert metrics["phenotype_unmatched_to_cohort"] == "3"
 
@@ -200,7 +237,7 @@ def test_prepare_accepts_hash_prefixed_sample_id_parameter(tmp_path):
 def test_prepare_reports_unmatched_ids_clearly_when_overlap_below_minimum(tmp_path):
     cohort = _sample_ids(25, prefix="BGSI_")
     wrong_ids = _sample_ids(25, prefix="HOSP_")
-    lines = ["IID\tBMI"] + [f"{sid}\t{22 + i * 0.4:.2f}" for i, sid in enumerate(wrong_ids)]
+    lines = [IID_BMI_HEADER] + [f"{sid}\t{22 + i * 0.4:.2f}" for i, sid in enumerate(wrong_ids)]
 
     done, _ = _run_prepare(tmp_path, "\n".join(lines) + "\n", cohort)
 
@@ -212,14 +249,14 @@ def test_prepare_reports_unmatched_ids_clearly_when_overlap_below_minimum(tmp_pa
 
 def test_prepare_rejects_duplicate_sample_ids_and_non_numeric_values(tmp_path):
     samples = _sample_ids(25)
-    dup_lines = ["IID\tBMI", f"{samples[0]}\t21.5", f"{samples[0]}\t22.0"] + [
+    dup_lines = [IID_BMI_HEADER, f"{samples[0]}\t21.5", f"{samples[0]}\t22.0"] + [
         f"{sid}\t{20 + i}" for i, sid in enumerate(samples[1:])
     ]
     done_dup, _ = _run_prepare(tmp_path, "\n".join(dup_lines) + "\n", samples)
     assert done_dup.returncode != 0
     assert "duplicate" in done_dup.stderr.lower()
 
-    bad_lines = ["IID\tBMI", f"{samples[0]}\thigh"] + [
+    bad_lines = [IID_BMI_HEADER, f"{samples[0]}\thigh"] + [
         f"{sid}\t{20 + i}" for i, sid in enumerate(samples[1:])
     ]
     done_bad, _ = _run_prepare(tmp_path, "\n".join(bad_lines) + "\n", samples)
@@ -229,7 +266,7 @@ def test_prepare_rejects_duplicate_sample_ids_and_non_numeric_values(tmp_path):
 
 def test_prepare_rejects_low_variance_and_multi_cohort_manifest(tmp_path):
     samples = _sample_ids(25)
-    binary_lines = ["IID\tBMI"] + [
+    binary_lines = [IID_BMI_HEADER] + [
         f"{sid}\t{1 if i % 2 == 0 else 2}" for i, sid in enumerate(samples)
     ]
     done_bin, _ = _run_prepare(tmp_path, "\n".join(binary_lines) + "\n", samples)
@@ -243,7 +280,7 @@ def test_prepare_rejects_low_variance_and_multi_cohort_manifest(tmp_path):
         "receipt_sha256": "rcpt888",
         "samples": samples[12:],
     }
-    good_lines = ["IID\tBMI"] + [f"{sid}\t{20 + i}" for i, sid in enumerate(samples)]
+    good_lines = [IID_BMI_HEADER] + [f"{sid}\t{20 + i}" for i, sid in enumerate(samples)]
     done_multi, _ = _run_prepare(
         tmp_path, "\n".join(good_lines) + "\n", samples, manifest=multi_manifest
     )
@@ -257,7 +294,7 @@ def test_prepare_rejects_low_variance_and_multi_cohort_manifest(tmp_path):
 
 
 def _write_sumstats(path: Path, rows: list[dict[str, str]]) -> None:
-    fields = ["#CHROM", "POS", "ID", "REF", "ALT", "A1", "OBS_CT", "BETA", "SE", "T_STAT", "P"]
+    fields = [CHROM_COL, "POS", "ID", "REF", "ALT", "A1", "OBS_CT", "BETA", "SE", "T_STAT", "P"]
     with path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields, delimiter="\t", lineterminator="\n")
         writer.writeheader()
@@ -270,19 +307,17 @@ def _run_collect(
     *,
     cohort_id: str = "gwas_bmi_01",
     extra_args: list[str] | None = None,
-) -> tuple[subprocess.CompletedProcess[str], Path]:
+) -> tuple[SimpleNamespace, Path]:
     sumstats = tmp_path / f"{cohort_id}.PHENO1.glm.linear"
     _write_sumstats(sumstats, sumstats_rows)
     out_dir = tmp_path / "results"
     out_dir.mkdir(exist_ok=True)
-    provenance_in = tmp_path / "provenance.json"
+    provenance_in = tmp_path / PROVENANCE_JSON
     provenance_in.write_text(
         json.dumps({"analysis_id": cohort_id, "manifest_sha256": "abc123"}),
         encoding="utf-8",
     )
-    cmd = [
-        sys.executable,
-        str(COLLECT_SCRIPT),
+    argv = [
         "--sumstats",
         str(sumstats),
         "--out-dir",
@@ -295,8 +330,8 @@ def _run_collect(
         "6",
     ]
     if extra_args:
-        cmd.extend(extra_args)
-    done = subprocess.run(cmd, capture_output=True, text=True)
+        argv.extend(extra_args)
+    done = _invoke_main(COLLECT_MOD, argv)
     return done, out_dir
 
 
@@ -311,7 +346,7 @@ def _sumstats_row(
 ) -> dict[str, str]:
     clean_chrom = chrom[3:] if chrom.startswith("chr") else chrom
     return {
-        "#CHROM": chrom,
+        CHROM_COL: chrom,
         "POS": pos,
         "ID": f"{clean_chrom}:{pos}:A:G",
         "REF": "A",
@@ -355,7 +390,7 @@ def test_collect_streams_top_100_preserves_zero_p_and_writes_summary_and_provena
     p_values = [float(r["P"]) for r in top_hits]
     assert p_values == sorted(p_values)
 
-    summary = json.loads((out_dir / "gwas_bmi_01.summary.json").read_text(encoding="utf-8"))
+    summary = json.loads((out_dir / SUMMARY_JSON).read_text(encoding="utf-8"))
     assert summary["tested_variants"] == 252  # 250 + 2 valid special rows (NA excluded)
     assert summary["genome_wide_significant"] == 2
     assert summary["top_hit"]["ID"] == "1:100000:A:G"
@@ -388,7 +423,7 @@ def test_collect_bounded_memory_histogram_mode_produces_valid_plots_and_summary(
     )
 
     assert done.returncode == 0, done.stderr
-    summary = json.loads((out_dir / "gwas_bmi_01.summary.json").read_text(encoding="utf-8"))
+    summary = json.loads((out_dir / SUMMARY_JSON).read_text(encoding="utf-8"))
     assert summary["tested_variants"] == 302
     assert summary["top_hit"]["ID"] == "1:100000:A:G"
     assert summary["lambda_gc"] is not None and math.isfinite(summary["lambda_gc"])
@@ -400,7 +435,7 @@ def test_collect_bounded_memory_histogram_mode_produces_valid_plots_and_summary(
 def test_collect_handles_zero_valid_variants_cleanly(tmp_path):
     rows = [
         {
-            "#CHROM": "1",
+            CHROM_COL: "1",
             "POS": "100",
             "ID": "1:100:A:G",
             "REF": "A",
@@ -416,11 +451,44 @@ def test_collect_handles_zero_valid_variants_cleanly(tmp_path):
     done, out_dir = _run_collect(tmp_path, rows)
 
     assert done.returncode == 0, done.stderr
-    summary = json.loads((out_dir / "gwas_bmi_01.summary.json").read_text(encoding="utf-8"))
+    summary = json.loads((out_dir / SUMMARY_JSON).read_text(encoding="utf-8"))
     assert summary["tested_variants"] == 0
     assert summary["top_hit"] is None
     with (out_dir / "gwas_bmi_01.top-hits.tsv").open(encoding="utf-8", newline="") as handle:
         assert list(csv.DictReader(handle, delimiter="\t")) == []
+
+
+def test_collect_render_plots_writes_manhattan_and_qq_with_stub_backend(tmp_path, monkeypatch):
+    saved_paths: list[str] = []
+    stub_plt = ModuleType("matplotlib.pyplot")
+    for fn_name in (
+        "figure", "scatter", "axhline", "xticks", "xlabel", "ylabel",
+        "title", "legend", "tight_layout", "plot", "xlim", "ylim", "close",
+    ):
+        setattr(stub_plt, fn_name, lambda *args, **kwargs: None)
+    stub_plt.savefig = lambda path, **_kwargs: saved_paths.append(str(path))
+
+    stub_mpl = ModuleType("matplotlib")
+    stub_mpl.use = lambda _backend: None
+    stub_mpl.pyplot = stub_plt
+    monkeypatch.setitem(sys.modules, "matplotlib", stub_mpl)
+    monkeypatch.setitem(sys.modules, "matplotlib.pyplot", stub_plt)
+
+    exact_dir = tmp_path / "exact"
+    binned_dir = tmp_path / "binned"
+    exact_dir.mkdir()
+    binned_dir.mkdir()
+    done_exact, out_exact = _run_collect(exact_dir, _synthetic_sumstats_rows(80))
+    assert done_exact.returncode == 0, done_exact.stderr
+    done_binned, out_binned = _run_collect(
+        binned_dir, _synthetic_sumstats_rows(120), extra_args=["--max-exact-points", "30"]
+    )
+    assert done_binned.returncode == 0, done_binned.stderr
+
+    assert str(out_exact / "gwas_bmi_01.manhattan.png") in saved_paths
+    assert str(out_exact / "gwas_bmi_01.qq.png") in saved_paths
+    assert str(out_binned / "gwas_bmi_01.manhattan.png") in saved_paths
+    assert str(out_binned / "gwas_bmi_01.qq.png") in saved_paths
 
 
 # ---------------------------------------------------------------------------
@@ -573,7 +641,7 @@ def test_synthetic_25_sample_grch38_plink2_end_to_end(tmp_path):
     run_plink2(
         "--vcf", str(vcf_path),
         "--double-id",
-        "--keep", str(prepared / "keep.txt"),
+        "--keep", str(prepared / KEEP_TXT),
         "--allow-extra-chr",
         "--autosome",
         "--set-all-var-ids", "@:#:$r:$a",
@@ -586,7 +654,7 @@ def test_synthetic_25_sample_grch38_plink2_end_to_end(tmp_path):
     run_plink2(
         "--pfile", str(qc_dir / "raw"),
         "--rm-dup", "exclude-mismatch",
-        "--pheno", str(prepared / "phenotype.tsv"), "--pheno-name", "PHENO1",
+        "--pheno", str(prepared / PHENOTYPE_TSV), "--pheno-name", "PHENO1",
         "--geno", "0.02", "--mind", "0.02", "--maf", "0.01", "--mac", "5",
         "--hwe", "1e-6", "midp", "keep-fewhet",
         "--threads", "2", "--memory", "1024",
@@ -623,7 +691,7 @@ def test_synthetic_25_sample_grch38_plink2_end_to_end(tmp_path):
     run_plink2(
         "--pfile", str(qc_dir / "clean"),
         "--keep", str(struct_dir / "king.king.cutoff.in.id"),
-        "--pheno", str(prepared / "phenotype.tsv"), "--pheno-name", "PHENO1",
+        "--pheno", str(prepared / PHENOTYPE_TSV), "--pheno-name", "PHENO1",
         "--covar", str(struct_dir / "pca.eigenvec"), "--covar-name", "PC1,PC2,PC3,PC4",
         "--covar-variance-standardize",
         "--mac", "5",
@@ -635,21 +703,18 @@ def test_synthetic_25_sample_grch38_plink2_end_to_end(tmp_path):
     glm_path = assoc_dir / "gwas_bmi_01.PHENO1.glm.linear"
     assert glm_path.is_file() and glm_path.stat().st_size > 0
     results_dir = tmp_path / "results"
-    collect = subprocess.run(
+    collect = _invoke_main(
+        COLLECT_MOD,
         [
-            sys.executable,
-            str(COLLECT_SCRIPT),
             "--sumstats", str(glm_path),
             "--out-dir", str(results_dir),
             "--prefix", "gwas_bmi_01",
-            "--provenance-in", str(prepared / "provenance.json"),
+            "--provenance-in", str(prepared / PROVENANCE_JSON),
             "--effective-pcs", "4",
         ],
-        capture_output=True,
-        text=True,
     )
     assert collect.returncode == 0, collect.stderr
-    summary = json.loads((results_dir / "gwas_bmi_01.summary.json").read_text(encoding="utf-8"))
+    summary = json.loads((results_dir / SUMMARY_JSON).read_text(encoding="utf-8"))
     assert summary["tested_variants"] >= 50
     assert summary["top_hit"] is not None
 

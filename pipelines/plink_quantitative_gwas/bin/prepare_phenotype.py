@@ -203,7 +203,6 @@ def _format_mismatch_error(
 
 def _write_outputs(
     out_dir: Path,
-    bundle: CohortBundle,
     matched: list[tuple[str, float]],
     metrics_rows: list[tuple[str, object]],
     provenance: dict,
@@ -289,7 +288,7 @@ def prepare_phenotype(args: argparse.Namespace) -> None:
         "phenotype_column": args.phenotype_column,
         "sample_id_column": args.sample_id_column,
     }
-    _write_outputs(Path(args.out_dir), bundle, matched, metrics_rows, provenance)
+    _write_outputs(Path(args.out_dir), matched, metrics_rows, provenance)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -309,7 +308,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
         prepare_phenotype(args)
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     return 0
