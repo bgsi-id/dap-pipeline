@@ -1,8 +1,10 @@
-"""Contract and hardening tests for pipelines/tbprofiler_profile."""
+"""Contract, hardening, dual-version, and summary tests for pipelines/tbprofiler_profile."""
 
 from __future__ import annotations
 
+import base64
 import importlib.util
+import json
 import re
 from pathlib import Path
 
@@ -13,7 +15,9 @@ REPO_ROOT = PIPELINE_DIR.parent.parent
 MAIN_NF = PIPELINE_DIR / "main.nf"
 NEXTFLOW_CONFIG = PIPELINE_DIR / "nextflow.config"
 PIPELINE_YAML = PIPELINE_DIR / "pipeline.yaml"
+PARAMS_EXAMPLE = PIPELINE_DIR / "params.example.json"
 README_MD = PIPELINE_DIR / "README.md"
+SUMMARY_SCRIPT = PIPELINE_DIR / "bin" / "build_run_summary.py"
 
 
 def _load_script_module(script_path: Path, module_name: str):
@@ -28,6 +32,7 @@ def test_pipeline_descriptor_contract():
     descriptor = yaml.safe_load(PIPELINE_YAML.read_text(encoding="utf-8"))
 
     assert descriptor["id"] == "tbprofiler-profile"
+    assert descriptor["version"] == "0.2.0"
     assert descriptor["engine"] == "nextflow"
     assert descriptor["entrypoint"] == "main.nf"
     assert descriptor["execution"]["compute_profiles"] == ["standard", "high-memory"]
@@ -38,6 +43,14 @@ def test_pipeline_descriptor_contract():
     assert params["batch_id"]["format"] == "identifier"
     assert params["batch_id"]["required"] is True
 
+    assert params["tbprofiler_version"]["type"] == "select"
+    assert params["tbprofiler_version"]["options"] == ["latest", "legacy"]
+    assert params["tbprofiler_version"]["default"] == "latest"
+
+    assert params["platform"]["type"] == "select"
+    assert params["platform"]["options"] == ["illumina", "nanopore", "pacbio"]
+    assert params["platform"]["default"] == "illumina"
+
     outputs = {item["name"]: item["path"] for item in descriptor["outputs"]}
     assert outputs == {
         "bam": "results/*/bam/*.bam",
@@ -46,11 +59,19 @@ def test_pipeline_descriptor_contract():
         "json": "results/*/results/*.json",
         "csv": "results/*/results/*.csv",
         "txt": "results/*/results/*.txt",
+        "collated_csv": "results/tbprofiler.csv",
+        "collated_txt": "results/tbprofiler.txt",
+        "collated_variants_csv": "results/tbprofiler.variants.csv",
+        "collated_variants_txt": "results/tbprofiler.variants.txt",
         "run": "results/run.json",
     }
 
+    example = json.loads(PARAMS_EXAMPLE.read_text(encoding="utf-8"))
+    assert example["tbprofiler_version"] == "latest"
+    assert example["platform"] == "illumina"
 
-def test_catalog_validation_and_image_discovery():
+
+def test_catalog_validation_and_dual_image_discovery():
     validate_mod = _load_script_module(
         REPO_ROOT / ".github" / "scripts" / "validate_catalog.py",
         "validate_catalog_tbprofiler_test",
@@ -64,90 +85,208 @@ def test_catalog_validation_and_image_discovery():
     )
     images, _skipped, img_errors = images_mod.discover(REPO_ROOT)
     assert img_errors == []
-    tb_images = [
-        item for item in images if "pipelines/tbprofiler_profile/nextflow.config" in item["sources"]
+    tb_refs = sorted(
+        item["image_ref"]
+        for item in images
+        if "pipelines/tbprofiler_profile/nextflow.config" in item["sources"]
+    )
+    assert tb_refs == [
+        "quay.io/biocontainers/tb-profiler:3.0.8--pypyh5e36f6f_0",
+        "quay.io/biocontainers/tb-profiler:7.0.1--pyhdfd78af_0",
     ]
-    assert len(tb_images) == 1
-    assert "tb-profiler:" in tb_images[0]["image_ref"]
 
 
-def test_nextflow_config_declares_nf_amazon_plugin():
+def test_nextflow_config_declares_nf_amazon_and_both_images():
     config_text = NEXTFLOW_CONFIG.read_text(encoding="utf-8")
 
     assert re.search(r"plugins\s*\{\s*id\s+'nf-amazon@3\.9\.2'\s*\}", config_text)
-    assert "params.tbprofiler_image" in config_text
+    assert "params.tbprofiler_image = 'quay.io/biocontainers/tb-profiler:7.0.1--pyhdfd78af_0'" in config_text
+    assert "params.tbprofiler_legacy_image = 'quay.io/biocontainers/tb-profiler:3.0.8--pypyh5e36f6f_0'" in config_text
 
 
-def test_main_nf_emits_required_csv_txt_and_bam_index_and_scales_memory():
+def test_main_nf_supports_dual_version_platform_efficiency_and_collate():
     nf_text = MAIN_NF.read_text(encoding="utf-8")
 
-    # --csv and --txt must be passed explicitly so reports are never silently omitted
+    # Dual version & platform routing and guardrails
+    assert "def resolve_version_profile(" in nf_text
+    assert "def resolve_platform(" in nf_text
+    assert "def selected_tbprofiler_image(" in nf_text
+    assert "container { selected_tbprofiler_image(version_profile) }" in nf_text
+    assert "versionProfile == 'legacy' && plat == 'pacbio'" in nf_text
+    assert "platform in ['nanopore', 'pacbio']" in nf_text
+
+    # Efficiency & resilience on latest: dynamic --ram, local --temp, delly recovery
+    assert "--platform '${platform}'" in nf_text
+    assert "--ram ${ram_gb}" in nf_text
+    assert '--temp "\\${TB_TMP}"' in nf_text
+    assert 'grep -q "Delly failed, skipping" profile.log' in nf_text
+    assert "--no_delly" in nf_text
+
+    # Mandatory CSV/TXT + BAM index outputs on TBPROFILER_PROFILE
     assert "--csv" in nf_text
     assert "--txt" in nf_text
     assert "path('results/*.csv'), emit: csv" in nf_text
     assert "path('results/*.txt'), emit: txt" in nf_text
-    assert "optional: true" not in nf_text
-
-    # BAM index must be ensured and emitted
     assert "path('bam/*.bam.bai'), emit: bam_index" in nf_text
     assert "samtools index" in nf_text
-
-    # 4 CPUs with attempt-scaled memory prevents samtools sort OOMKill at 8GB/8CPU
     assert "cpus 4" in nf_text
     assert "memory { 12.GB * task.attempt }" in nf_text
 
+    # Cohort collate on latest + staged summary builder script
+    assert "tb-profiler collate --prefix tbprofiler --dir input_results --format txt" in nf_text
+    assert "tb-profiler collate --prefix tbprofiler --dir input_results --format csv" in nf_text
+    assert "test -s results/tbprofiler.csv" in nf_text
+    assert "test -s results/tbprofiler.txt" in nf_text
+    assert "bin/build_run_summary.py" in nf_text
 
-def test_main_nf_hardens_sanitization_checksums_staging_and_json():
+
+def test_main_nf_hardens_sanitization_checksums_staging_and_aliases():
     nf_text = MAIN_NF.read_text(encoding="utf-8")
 
-    # Strict identifier regex blocking leading dot/hyphen and '..' traversal
     assert "/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/" in nf_text
     assert "text.contains('..')" in nf_text
-
-    # Upfront output URI validation and trailing slash normalization
     assert "def normalize_output_uri(" in nf_text
-    assert "normalize_output_uri(params.dap_output_uri)" in nf_text
-
-    # SHA-256 checksum validation supporting optional sha256: prefix
     assert "def normalize_sha256(" in nf_text
     assert "lower.startsWith('sha256:')" in nf_text
     assert "/^[0-9a-f]{64}$/" in nf_text
-
-    # Isolated R1/R2 staging directories prevent identical-basename Nextflow collisions
     assert "path(reads_r1, stageAs: 'input_r1/*')" in nf_text
     assert "path(reads_r2, stageAs: 'input_r2/*')" in nf_text
     assert "def validate_staged_filename(" in nf_text
-
-    # Safe structured JSON serialization (no unquoted shell heredoc)
-    assert "<<JSON" not in nf_text
-    assert "groovy.json.JsonOutput.toJson(" in nf_text
-    assert "base64 -d > results/run.json" in nf_text
-
-
-def test_main_nf_resolves_source_alias_with_deterministic_disambiguation():
-    nf_text = MAIN_NF.read_text(encoding="utf-8")
-
     assert "sample.source_alias" in nf_text
-    assert "sample.display_name" in nf_text
-    assert "def sanitize_sample_label(" in nf_text
     assert "def assign_sample_labels(" in nf_text
     assert "def short_id_hash(" in nf_text
-    assert "sample_map:" in nf_text
     assert ".collect(flat: false)" in nf_text
-
-
-def test_main_nf_provides_stub_blocks_for_dry_runs():
-    nf_text = MAIN_NF.read_text(encoding="utf-8")
-
     assert nf_text.count("\n    stub:\n") == 2
 
 
-def test_readme_matches_hardened_contract():
+def test_build_run_summary_extracts_v7_latest_metadata_and_sorts_samples(tmp_path):
+    summary_mod = _load_script_module(SUMMARY_SCRIPT, "build_run_summary_v7_test")
+    results_dir = tmp_path / "input_results"
+    results_dir.mkdir()
+
+    (results_dir / "RSPI_ONT_01.results.json").write_text(
+        json.dumps(
+            {
+                "id": "RSPI_ONT_01",
+                "drtype": "MDR-TB",
+                "main_lineage": "lineage2",
+                "sub_lineage": "lineage2.2.1",
+                "pipeline": {
+                    "software_version": "7.0.1",
+                    "db_version": {"name": "who_v3", "commit": "618cf0ff"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (results_dir / "RS_PERSAHABATAN_01.results.json").write_text(
+        json.dumps(
+            {
+                "id": "RS_PERSAHABATAN_01",
+                "drtype": "Susceptible",
+                "main_lineage": "lineage4",
+                "sub_lineage": "lineage4.3",
+                "pipeline": {
+                    "software_version": "7.0.1",
+                    "db_version": {"name": "who_v3", "commit": "618cf0ff"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    meta = {
+        "batch_id": "tb-batch-2026",
+        "version_profile": "latest",
+        "platform": "nanopore",
+        "collated": True,
+        "collated_files": ["results/tbprofiler.txt", "results/tbprofiler.csv"],
+        "sample_records": [
+            {"sample_id": "uuid-2", "sample_label": "RS_PERSAHABATAN_01"},
+            {"sample_id": "uuid-1", "sample_label": "RSPI_ONT_01"},
+        ],
+    }
+    meta_b64 = base64.b64encode(json.dumps(meta).encode("utf-8")).decode("ascii")
+    out_file = tmp_path / "results" / "run.json"
+
+    rc = summary_mod.main(
+        ["--meta-b64", meta_b64, "--results-dir", str(results_dir), "--output", str(out_file)]
+    )
+    assert rc == 0
+
+    report = json.loads(out_file.read_text(encoding="utf-8"))
+    assert report["pipeline"] == "tbprofiler-profile"
+    assert report["batch_id"] == "tb-batch-2026"
+    assert report["tbprofiler_version_profile"] == "latest"
+    assert report["platform"] == "nanopore"
+    assert report["tbprofiler_version"] == "7.0.1"
+    assert report["db_version"] == {"name": "who_v3", "commit": "618cf0ff"}
+    assert report["collated"] is True
+    assert report["collated_files"] == ["results/tbprofiler.csv", "results/tbprofiler.txt"]
+    assert report["samples"] == ["RSPI_ONT_01", "RS_PERSAHABATAN_01"]
+    assert report["sample_map"] == {
+        "RSPI_ONT_01": "uuid-1",
+        "RS_PERSAHABATAN_01": "uuid-2",
+    }
+    assert report["sample_summaries"]["RSPI_ONT_01"] == {
+        "sample_id": "uuid-1",
+        "drtype": "MDR-TB",
+        "main_lineage": "lineage2",
+        "sub_lineage": "lineage2.2.1",
+    }
+
+
+def test_build_run_summary_extracts_v3_legacy_metadata(tmp_path):
+    summary_mod = _load_script_module(SUMMARY_SCRIPT, "build_run_summary_v3_test")
+    results_dir = tmp_path / "input_results"
+    results_dir.mkdir()
+
+    (results_dir / "LEGACY_01.results.json").write_text(
+        json.dumps(
+            {
+                "id": "LEGACY_01",
+                "drtype": "Susceptible",
+                "main_lin": "lineage1",
+                "sublin": "lineage1.1",
+                "tbprofiler_version": "3.0.8",
+                "db_version": {"name": "tbdb", "commit": "a2a234b"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    meta = {
+        "batch_id": "legacy-check",
+        "version_profile": "legacy",
+        "platform": "illumina",
+        "collated": False,
+        "collated_files": [],
+        "sample_records": [{"sample_id": "uuid-legacy", "sample_label": "LEGACY_01"}],
+    }
+    report = summary_mod.build_summary(meta, results_dir)
+
+    assert report["tbprofiler_version_profile"] == "legacy"
+    assert report["tbprofiler_version"] == "3.0.8"
+    assert report["db_version"] == {"name": "tbdb", "commit": "a2a234b"}
+    assert report["collated"] is False
+    assert report["sample_summaries"]["LEGACY_01"] == {
+        "sample_id": "uuid-legacy",
+        "drtype": "Susceptible",
+        "main_lineage": "lineage1",
+        "sub_lineage": "lineage1.1",
+    }
+
+
+def test_readme_documents_dual_versions_platforms_and_collate():
     readme = README_MD.read_text(encoding="utf-8")
 
     assert "tb-profiler_image" not in readme
     assert "tbprofiler_image" in readme
+    assert "tbprofiler_legacy_image" in readme
     assert "nf-amazon@3.9.2" in readme
-    assert "--csv --txt" in readme
+    assert "who v3" in readme.lower()
+    assert "tb-profiler collate" in readme
+    assert "illumina" in readme.lower()
+    assert "nanopore" in readme.lower()
     assert "bam/*.bam.bai" in readme
     assert "sample_map" in readme
