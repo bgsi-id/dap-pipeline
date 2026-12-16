@@ -15,7 +15,7 @@ estimate: "Input-dependent; profiling scales horizontally by sample"
 token_estimate: 5
 execution:
   preferred_location: alor
-  compute_profiles: [standard]
+  compute_profiles: [standard, high-memory]
 inputs:
   - role: fastq_r1
     label: Forward (or single-end) WGS FASTQ
@@ -38,9 +38,11 @@ data_input:
 parameters:
   - name: batch_id
     type: string
+    format: identifier
     required: true
 outputs:
   - {name: bam, path: "results/*/bam/*.bam", media_type: application/octet-stream}
+  - {name: bam_index, path: "results/*/bam/*.bam.bai", media_type: application/octet-stream}
   - {name: vcf, path: "results/*/vcf/*.vcf.gz", media_type: application/gzip}
   - {name: json, path: "results/*/results/*.json", media_type: application/json}
   - {name: csv, path: "results/*/results/*.csv", media_type: text/csv}
