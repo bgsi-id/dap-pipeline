@@ -63,6 +63,119 @@ jobs:
       - name: Test the CI scripts
         run: python -m pytest -q .github/scripts/tests
 
+  # ------------------------------------------------------- nextflow-lint
+  nextflow-lint:
+    name: nextflow lint (26.04.6 strict)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NXF_VER: "26.04.6"
+      NXF_DIST_SHA256: "182a63c74074e2dc7956ffa3c8cd59de952ed2c44394e21faf5e1736b945444c"
+      NXF_DISABLE_CHECK_LATEST: "true"
+      NXF_ANSI_LOG: "false"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install Nextflow 26.04.6
+        run: |
+          set -euo pipefail
+          mkdir -p "${HOME}/.local/bin" "${RUNNER_TEMP}/nxf-home"
+          echo "NXF_HOME=${RUNNER_TEMP}/nxf-home" >> "${GITHUB_ENV}"
+          curl -fsSL "https://github.com/nextflow-io/nextflow/releases/download/v${NXF_VER}/nextflow-${NXF_VER}-dist" \
+            -o "${HOME}/.local/bin/nextflow"
+          printf '%s  %s\n' "${NXF_DIST_SHA256}" "${HOME}/.local/bin/nextflow" | sha256sum -c -
+          chmod +x "${HOME}/.local/bin/nextflow"
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.local/bin/nextflow" -version
+      - name: Lint catalog pipelines with strict syntax parser
+        run: |
+          set -euo pipefail
+          failed=0
+          while IFS= read -r dir; do
+            echo "=== nextflow lint ${dir} ==="
+            if ! nextflow lint "${dir}"; then
+              failed=1
+            fi
+          done < <(awk '/^[[:space:]]*path:[[:space:]]*pipelines\// { print $2 }' catalog.yaml)
+          exit "${failed}"
+      - name: Stub-run TB and phylogeny pipelines
+        run: |
+          set -euo pipefail
+          repo_root="${PWD}"
+          tmp="${RUNNER_TEMP}/nf-stub"
+          mkdir -p "${tmp}"
+          printf 'executor {\n  cpus = 32\n  memory = "64 GB"\n}\n' > "${tmp}/stub.config"
+
+          failed=0
+          run_stub() {
+            local label="$1"
+            local workdir="$2"
+            local expected="$3"
+            local pipeline="$4"
+            shift 4
+            echo "=== stub-run: ${label} ==="
+            if (cd "${workdir}" && nextflow -c "${tmp}/stub.config" run "${pipeline}" -stub-run "$@") && test -s "${expected}"; then
+              echo "PASS: ${label}"
+            else
+              echo "::error::Stub-run failed: ${label}"
+              [ -f "${workdir}/.nextflow.log" ] && tail -n 40 "${workdir}/.nextflow.log"
+              failed=1
+            fi
+          }
+
+          # tbprofiler-profile: single-end project file mode
+          mkdir -p "${tmp}/tbp-file/in"
+          printf '@r1\nACGT\n+\nIIII\n' | gzip -c > "${tmp}/tbp-file/in/sample...a_r1.fastq.gz"
+          run_stub "tbprofiler-profile (file)" "${tmp}/tbp-file" "${tmp}/tbp-file/out/results/run.json" \
+            "${repo_root}/pipelines/tbprofiler_profile" \
+            --batch_id STUB_TBP --reads_r1_uri "${tmp}/tbp-file/in/sample...a_r1.fastq.gz" \
+            --dap_output_uri "${tmp}/tbp-file/out/"
+          test -s "${tmp}/tbp-file/out/results/sample_a/results/sample_a.results.json" || failed=1
+
+          # tbprofiler-profile: manifest mode with colliding preferred_label
+          mkdir -p "${tmp}/tbp-pack/in"
+          printf '@r1\nACGT\n+\nIIII\n' | gzip -c > "${tmp}/tbp-pack/in/s1.fastq.gz"
+          printf '@r2\nTGCA\n+\nIIII\n' | gzip -c > "${tmp}/tbp-pack/in/s2.fastq.gz"
+          cat > "${tmp}/tbp-pack/manifest.json" <<EOF
+          {"schema":"urn:bgsi:dap:resolved-inputs:1","samples":[
+            {"id":"id-1","source_alias":"DUP..1","assets":[{"role":"fastq_r1","access_uri":"${tmp}/tbp-pack/in/s1.fastq.gz"}]},
+            {"id":"id-2","source_alias":"DUP..1","assets":[{"role":"fastq_r1","access_uri":"${tmp}/tbp-pack/in/s2.fastq.gz"}]}
+          ]}
+          EOF
+          run_stub "tbprofiler-profile (pack)" "${tmp}/tbp-pack" "${tmp}/tbp-pack/out/results/run.json" \
+            "${repo_root}/pipelines/tbprofiler_profile" \
+            --batch_id STUB_PACK --dap_input_manifest "${tmp}/tbp-pack/manifest.json" \
+            --dap_output_uri "${tmp}/tbp-pack/out"
+          if [ -s "${tmp}/tbp-pack/out/results/run.json" ]; then
+            python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); labels = d["samples"]; assert len(labels) == 2 and len(set(labels)) == 2 and all(x.startswith("DUP_1_") for x in labels), labels' "${tmp}/tbp-pack/out/results/run.json" || failed=1
+          fi
+
+          # iqtree-phylogeny: alignment mode
+          mkdir -p "${tmp}/iq/in"
+          printf '>S1\nACGT\n>S2\nACGA\n>S3\nTCGT\n>S4\nTCGA\n' > "${tmp}/iq/in/cohort.fasta"
+          run_stub "iqtree-phylogeny" "${tmp}/iq" "${tmp}/iq/out/results/run.json" \
+            "${repo_root}/pipelines/iqtree_phylogeny" \
+            --analysis_id STUB_IQ --alignment_uri "${tmp}/iq/in/cohort.fasta" \
+            --dap_output_uri "${tmp}/iq/out/"
+          test -s "${tmp}/iq/out/results/STUB_IQ.treefile" || failed=1
+
+          # tb-phylogeny: folder mode with excluded .delly. VCF and colliding basenames
+          mkdir -p "${tmp}/tbp-tree/vcfs/a" "${tmp}/tbp-tree/vcfs/b"
+          touch "${tmp}/tbp-tree/vcfs/a/S1.vcf.gz" "${tmp}/tbp-tree/vcfs/b/S1.vcf.gz" \
+            "${tmp}/tbp-tree/vcfs/S2.vcf.gz" "${tmp}/tbp-tree/vcfs/S3.vcf.gz" \
+            "${tmp}/tbp-tree/vcfs/S1.delly.vcf.gz"
+          run_stub "tb-phylogeny" "${tmp}/tbp-tree" "${tmp}/tbp-tree/out/results/run.json" \
+            "${repo_root}/pipelines/tb_phylogeny" \
+            --analysis_id STUB_TB --vcf_dir_uri "${tmp}/tbp-tree/vcfs" \
+            --include_h37rv_outgroup true --dap_output_uri "${tmp}/tbp-tree/out/"
+          test -s "${tmp}/tbp-tree/out/results/STUB_TB.treefile" || failed=1
+
+          exit "${failed}"
+
   # --------------------------------------------------------------- tests
   tests:
     name: pytest (pipelines)
@@ -374,12 +487,12 @@ jobs:
   # The weekly schedule skips the gates (nothing changed in the code) and still runs.
   discover-images:
     name: discover container images
-    needs: [validate, tests, sonarqube-sast, semgrep-sast, trivy-sca]
+    needs: [validate, nextflow-lint, tests, sonarqube-sast, semgrep-sast, trivy-sca]
     if: >-
       ${{ !cancelled() && (github.event_name == 'schedule' ||
-      (needs.validate.result == 'success' && needs.tests.result == 'success' &&
-      needs.sonarqube-sast.result == 'success' && needs.semgrep-sast.result == 'success' &&
-      needs.trivy-sca.result == 'success')) }}
+      (needs.validate.result == 'success' && needs.nextflow-lint.result == 'success' &&
+      needs.tests.result == 'success' && needs.sonarqube-sast.result == 'success' &&
+      needs.semgrep-sast.result == 'success' && needs.trivy-sca.result == 'success')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:

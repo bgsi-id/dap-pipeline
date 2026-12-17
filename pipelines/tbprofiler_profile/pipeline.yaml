@@ -1,7 +1,7 @@
 schema_version: "1.0"
 id: tbprofiler-profile
 name: TB-Profiler resistance and lineage profiling
-version: 0.4.0
+version: 0.4.1
 description: >-
   Detect Mycobacterium tuberculosis drug resistance and lineage from
   Illumina short-read or Oxford Nanopore (ONT) / PacBio long-read WGS FASTQ

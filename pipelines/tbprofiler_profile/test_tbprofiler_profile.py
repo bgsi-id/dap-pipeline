@@ -32,7 +32,7 @@ def test_pipeline_descriptor_contract():
     descriptor = yaml.safe_load(PIPELINE_YAML.read_text(encoding="utf-8"))
 
     assert descriptor["id"] == "tbprofiler-profile"
-    assert descriptor["version"] == "0.4.0"
+    assert descriptor["version"] == "0.4.1"
     assert descriptor["engine"] == "nextflow"
     assert descriptor["entrypoint"] == "main.nf"
     assert descriptor["execution"]["compute_profiles"] == ["standard", "high-memory"]
@@ -124,7 +124,7 @@ def test_nextflow_config_declares_nf_amazon_and_both_images():
     config_text = NEXTFLOW_CONFIG.read_text(encoding="utf-8")
 
     assert re.search(r"plugins\s*\{\s*id\s+'nf-amazon@3\.9\.2'\s*\}", config_text)
-    assert "version = '0.4.0'" in config_text
+    assert "version = '0.4.1'" in config_text
     assert "params.tbprofiler_image = 'quay.io/biocontainers/tb-profiler:7.0.1--pyhdfd78af_0'" in config_text
     assert "params.tbprofiler_legacy_image = 'quay.io/biocontainers/tb-profiler:3.0.8--pypyh5e36f6f_0'" in config_text
 

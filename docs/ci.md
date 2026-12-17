@@ -8,6 +8,7 @@ built or deployed from here: DAP runs the Nextflow workflows pinned to a full Gi
 | Job | What it does | Blocking |
 | --- | --- | --- |
 | `validate` | `catalog.yaml` contract check (`.github/scripts/validate_catalog.py`) and the tests of the CI scripts | yes |
+| `nextflow-lint` | `nextflow lint` (pinned `26.04.6` strict parser) across catalog pipelines plus `-stub-run` smoke checks for TB/phylogeny pipelines | yes |
 | `tests` | `pytest` over `pipelines/` | yes, except the known failures below |
 | `security / SonarQube SAST`, `security / Semgrep SAST`, `security / Trivy SCA (filesystem)` | SAST and SCA (Trivy also finds committed secrets). Findings go to SonarQube and DefectDojo | yes (Sonar quality gate, Semgrep ERROR, Trivy CRITICAL/HIGH) |
 | `discover-images` | Lists every container image the pipelines reference (`.github/scripts/list_images.py`) | yes (a malformed reference fails) |

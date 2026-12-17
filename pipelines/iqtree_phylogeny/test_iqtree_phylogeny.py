@@ -131,7 +131,7 @@ def _balanced_newick(names: list[str], branch: float = 0.01) -> str:
 def test_pipeline_descriptor_contract_and_catalog():
     descriptor = yaml.safe_load(PIPELINE_YAML.read_text(encoding="utf-8"))
     assert descriptor["id"] == "iqtree-phylogeny"
-    assert descriptor["version"] == "0.1.0"
+    assert descriptor["version"] == "0.1.1"
     assert descriptor["engine"] == "nextflow"
     assert descriptor["entrypoint"] == "main.nf"
     assert descriptor["data_input"]["allow_project_files_only"] is True
@@ -197,7 +197,7 @@ def test_pipeline_descriptor_contract_and_catalog():
 def test_nextflow_config_and_main_nf_enforce_ondemand_32gb_cap_and_safety():
     config_text = NEXTFLOW_CONFIG.read_text(encoding="utf-8")
     assert re.search(r"plugins\s*\{\s*id\s+'nf-amazon@3\.9\.2'\s*\}", config_text)
-    assert "version = '0.1.0'" in config_text
+    assert "version = '0.1.1'" in config_text
     assert "karpenter.sh/capacity-type=on-demand,dap.bgsi.go.id/runtime-pool=cpu-amd64-ondemand" in config_text
     assert "params.iqtree_memory_gb = 32" in config_text
     assert "params.iqtree_max_cpus = 16" in config_text
