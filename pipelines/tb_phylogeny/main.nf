@@ -638,7 +638,7 @@ process RENDER_AND_SUMMARIZE {
     path itol_manifest
     path render_script
     path summary_script
-    path iqtree_summary_helper
+    path iqtree_summary_helper, stageAs: 'iqtree_build_run_summary.py'
 
     output:
     path "results/${analysis_id}.tree.svg", emit: tree_svg
