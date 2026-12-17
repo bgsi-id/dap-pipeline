@@ -58,12 +58,14 @@ outputs.
    (supporting plain 64-hex or `sha256:` prefixed values).
 4. Run `tb-profiler profile --platform <platform> --csv --txt` per sample (on
    `latest`, using container-local `--temp` scratch and `--ram` sized to the
-   pod allocation, with automatic single retry via `--no_delly` if `delly`
-   cannot estimate library parameters on sparse/targeted libraries) and ensure
-   `bam/*.bam.bai` is indexed.
+   pod allocation, optional `--call_whole_genome` when `call_whole_genome` is
+   enabled for downstream phylogeny, and automatic single retry via `--no_delly`
+   if `delly` cannot estimate library parameters on sparse/targeted libraries)
+   and ensure `bam/*.bam.bai` is indexed.
 5. On `latest`, run `tb-profiler collate` across all samples to publish
    cohort-wide TSV/CSV resistance & lineage tables (`results/tbprofiler.txt`,
-   `results/tbprofiler.csv`, and variant matrices).
+   `results/tbprofiler.csv`, and variant matrices), plus `--itol` annotation
+   files under `results/itol/` when `generate_itol` is enabled (default `true`).
 6. Build `results/run.json` recording `batch_id`, `tbprofiler_version_profile`,
    `platform`, exact `tbprofiler_version` and `db_version`, `samples`,
    `sample_map`, and per-sample `sample_summaries`.
@@ -97,6 +99,7 @@ Example user-visible parameters are in `params.example.json`.
 - `results/tbprofiler.txt` — cohort collated resistance & lineage TSV (`latest`).
 - `results/tbprofiler.variants.csv` — cohort collated variant matrix CSV (`latest`).
 - `results/tbprofiler.variants.txt` — cohort collated variant matrix TSV (`latest`).
+- `results/itol/*.itol.txt` — lineage and drug-resistance iTOL annotation files (`latest`, when `generate_itol` is enabled).
 - `results/run.json` — batch-level provenance & summary (`pipeline`,
   `batch_id`, `tbprofiler_version_profile`, `platform`, `tbprofiler_version`,
   `db_version`, `collated`, `collated_files`, `samples`, `sample_map`, and

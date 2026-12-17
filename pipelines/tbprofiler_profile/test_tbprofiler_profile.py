@@ -32,7 +32,7 @@ def test_pipeline_descriptor_contract():
     descriptor = yaml.safe_load(PIPELINE_YAML.read_text(encoding="utf-8"))
 
     assert descriptor["id"] == "tbprofiler-profile"
-    assert descriptor["version"] == "0.3.0"
+    assert descriptor["version"] == "0.4.0"
     assert descriptor["engine"] == "nextflow"
     assert descriptor["entrypoint"] == "main.nf"
     assert descriptor["execution"]["compute_profiles"] == ["standard", "high-memory"]
@@ -64,6 +64,14 @@ def test_pipeline_descriptor_contract():
     assert params["platform"]["options"] == ["illumina", "nanopore", "pacbio"]
     assert params["platform"]["default"] == "illumina"
 
+    assert params["call_whole_genome"]["type"] == "boolean"
+    assert params["call_whole_genome"]["default"] is False
+    assert params["call_whole_genome"]["required"] is False
+
+    assert params["generate_itol"]["type"] == "boolean"
+    assert params["generate_itol"]["default"] is True
+    assert params["generate_itol"]["required"] is False
+
     outputs = {item["name"]: item["path"] for item in descriptor["outputs"]}
     assert outputs == {
         "bam": "results/*/bam/*.bam",
@@ -76,12 +84,15 @@ def test_pipeline_descriptor_contract():
         "collated_txt": "results/tbprofiler.txt",
         "collated_variants_csv": "results/tbprofiler.variants.csv",
         "collated_variants_txt": "results/tbprofiler.variants.txt",
+        "itol_annotations": "results/itol/*.itol.txt",
         "run": "results/run.json",
     }
 
     example = json.loads(PARAMS_EXAMPLE.read_text(encoding="utf-8"))
     assert example["tbprofiler_version"] == "latest"
     assert example["platform"] == "illumina"
+    assert example["call_whole_genome"] is False
+    assert example["generate_itol"] is True
 
 
 def test_catalog_validation_and_dual_image_discovery():
@@ -113,6 +124,7 @@ def test_nextflow_config_declares_nf_amazon_and_both_images():
     config_text = NEXTFLOW_CONFIG.read_text(encoding="utf-8")
 
     assert re.search(r"plugins\s*\{\s*id\s+'nf-amazon@3\.9\.2'\s*\}", config_text)
+    assert "version = '0.4.0'" in config_text
     assert "params.tbprofiler_image = 'quay.io/biocontainers/tb-profiler:7.0.1--pyhdfd78af_0'" in config_text
     assert "params.tbprofiler_legacy_image = 'quay.io/biocontainers/tb-profiler:3.0.8--pypyh5e36f6f_0'" in config_text
 
@@ -123,21 +135,27 @@ def test_main_nf_supports_dual_version_platform_efficiency_and_collate():
     # Dual version & platform routing and guardrails
     assert "def resolve_version_profile(" in nf_text
     assert "def resolve_platform(" in nf_text
+    assert "def resolve_bool(" in nf_text
     assert "def selected_tbprofiler_image(" in nf_text
     assert "def resolve_input_records(" in nf_text
     assert "def derive_sample_name_from_uri(" in nf_text
     assert "params.reads_r1_uri = null" in nf_text
     assert "params.reads_r2_uri = null" in nf_text
     assert "params.sample_name = null" in nf_text
+    assert "params.call_whole_genome = false" in nf_text
+    assert "params.generate_itol = true" in nf_text
     assert "Supply either dap_input_manifest or reads_r1_uri, not both" in nf_text
     assert "Either dap_input_manifest or reads_r1_uri is required" in nf_text
     assert "reads_r2_uri requires reads_r1_uri" in nf_text
     assert "container { selected_tbprofiler_image(version_profile) }" in nf_text
     assert "versionProfile == 'legacy' && plat == 'pacbio'" in nf_text
+    assert "callWholeGenome && versionProfile == 'legacy'" in nf_text
     assert "platform in ['nanopore', 'pacbio']" in nf_text
 
-    # Efficiency & resilience on latest: dynamic --ram, local --temp, delly recovery
+    # Efficiency & resilience on latest: dynamic --ram, local --temp, delly recovery, WGS mode
     assert "--platform '${platform}'" in nf_text
+    assert "def wgs_flag = call_whole_genome ? '--call_whole_genome' : ''" in nf_text
+    assert nf_text.count("${wgs_flag}") == 2
     assert "--ram ${ram_gb}" in nf_text
     assert '--temp "\\${TB_TMP}"' in nf_text
     assert 'grep -q "Delly failed, skipping" profile.log' in nf_text
@@ -153,9 +171,11 @@ def test_main_nf_supports_dual_version_platform_efficiency_and_collate():
     assert "cpus 4" in nf_text
     assert "memory { 12.GB * task.attempt }" in nf_text
 
-    # Cohort collate on latest + staged summary builder script
-    assert "tb-profiler collate --prefix tbprofiler --dir input_results --format txt" in nf_text
+    # Cohort collate on latest + optional iTOL annotations + staged summary builder script
+    assert "def itol_flag = generate_itol ? '--itol' : ''" in nf_text
+    assert "tb-profiler collate --prefix tbprofiler --dir input_results --format txt --temp \"\\${TB_TMP}\" ${itol_flag}" in nf_text
     assert "tb-profiler collate --prefix tbprofiler --dir input_results --format csv" in nf_text
+    assert "path 'results/itol/*.itol.txt', optional: true, emit: itol_annotations" in nf_text
     assert "test -s results/tbprofiler.csv" in nf_text
     assert "test -s results/tbprofiler.txt" in nf_text
     assert "bin/build_run_summary.py" in nf_text
@@ -221,6 +241,8 @@ def test_build_run_summary_extracts_v7_latest_metadata_and_sorts_samples(tmp_pat
         "input_mode": "project_files",
         "version_profile": "latest",
         "platform": "nanopore",
+        "call_whole_genome": True,
+        "generate_itol": True,
         "collated": True,
         "collated_files": ["results/tbprofiler.txt", "results/tbprofiler.csv"],
         "sample_records": [
@@ -242,6 +264,8 @@ def test_build_run_summary_extracts_v7_latest_metadata_and_sorts_samples(tmp_pat
     assert report["input_mode"] == "project_files"
     assert report["tbprofiler_version_profile"] == "latest"
     assert report["platform"] == "nanopore"
+    assert report["call_whole_genome"] is True
+    assert report["generate_itol"] is True
     assert report["tbprofiler_version"] == "7.0.1"
     assert report["db_version"] == {"name": "who_v3", "commit": "618cf0ff"}
     assert report["collated"] is True
@@ -290,6 +314,8 @@ def test_build_run_summary_extracts_v3_legacy_metadata(tmp_path):
 
     assert report["tbprofiler_version_profile"] == "legacy"
     assert report["input_mode"] == "pack_manifest"
+    assert report["call_whole_genome"] is False
+    assert report["generate_itol"] is False
     assert report["tbprofiler_version"] == "3.0.8"
     assert report["db_version"] == {"name": "tbdb", "commit": "a2a234b"}
     assert report["collated"] is False
@@ -316,3 +342,5 @@ def test_readme_documents_dual_versions_platforms_and_collate():
     assert "sample_map" in readme
     assert "reads_r1_uri" in readme
     assert "reads_r2_uri" in readme
+    assert "call_whole_genome" in readme
+    assert "generate_itol" in readme

@@ -73,6 +73,8 @@ def build_summary(meta: dict[str, Any], results_dir: Path) -> dict[str, Any]:
         "input_mode": str(meta.get("input_mode") or "pack_manifest"),
         "tbprofiler_version_profile": meta["version_profile"],
         "platform": meta["platform"],
+        "call_whole_genome": bool(meta.get("call_whole_genome", False)),
+        "generate_itol": bool(meta.get("generate_itol", False)),
         "tbprofiler_version": tbprofiler_version,
         "db_version": db_version,
         "collated": bool(meta.get("collated", False)),

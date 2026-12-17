@@ -1,7 +1,7 @@
 schema_version: "1.0"
 id: tbprofiler-profile
 name: TB-Profiler resistance and lineage profiling
-version: 0.3.0
+version: 0.4.0
 description: >-
   Detect Mycobacterium tuberculosis drug resistance and lineage from
   Illumina short-read or Oxford Nanopore (ONT) / PacBio long-read WGS FASTQ
@@ -92,6 +92,23 @@ parameters:
     options: [illumina, nanopore, pacbio]
     default: illumina
     required: false
+  - name: call_whole_genome
+    label: Call whole-genome variants (for phylogeny)
+    description: >-
+      Enable --call_whole_genome across the full H37Rv chromosome (latest v7.0.1
+      only) so output VCFs are suitable for downstream phylogenetic trees. Leave
+      disabled for faster routine resistance/lineage profiling.
+    type: boolean
+    default: false
+    required: false
+  - name: generate_itol
+    label: Generate iTOL annotation files
+    description: >-
+      Pass --itol to tb-profiler collate (latest v7.0.1 only) to emit lineage
+      and drug-resistance annotation .txt files under results/itol/ for iTOL.
+    type: boolean
+    default: true
+    required: false
 outputs:
   - {name: bam, path: "results/*/bam/*.bam", media_type: application/octet-stream}
   - {name: bam_index, path: "results/*/bam/*.bam.bai", media_type: application/octet-stream}
@@ -103,4 +120,5 @@ outputs:
   - {name: collated_txt, path: results/tbprofiler.txt, media_type: text/tab-separated-values}
   - {name: collated_variants_csv, path: results/tbprofiler.variants.csv, media_type: text/csv}
   - {name: collated_variants_txt, path: results/tbprofiler.variants.txt, media_type: text/tab-separated-values}
+  - {name: itol_annotations, path: "results/itol/*.itol.txt", media_type: text/plain}
   - {name: run, path: results/run.json, media_type: application/json}

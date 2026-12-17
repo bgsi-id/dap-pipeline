@@ -20,6 +20,29 @@ params.sample_name = null
 params.batch_id = null
 params.tbprofiler_version = 'latest'
 params.platform = 'illumina'
+params.call_whole_genome = false
+params.generate_itol = true
+
+
+def resolve_bool(def value, boolean defaultValue, String label) {
+    if (value == null) {
+        return defaultValue
+    }
+    if (value instanceof Boolean) {
+        return value
+    }
+    def normalized = value.toString().trim().toLowerCase()
+    if (!normalized) {
+        return defaultValue
+    }
+    if (normalized in ['true', '1', 'yes']) {
+        return true
+    }
+    if (normalized in ['false', '0', 'no']) {
+        return false
+    }
+    error "${label} must be true or false (got '${value}')"
+}
 
 
 def resolve_version_profile(def value) {
@@ -265,12 +288,14 @@ def resolve_input_records(String batchId) {
 }
 
 
-def encode_summary_meta(String batch_id, String version_profile, String platform, String input_mode, List sample_records, List collated_files) {
+def encode_summary_meta(String batch_id, String version_profile, String platform, String input_mode, List sample_records, List collated_files, boolean call_whole_genome, boolean generate_itol) {
     def payload = [
         batch_id: batch_id,
         version_profile: version_profile,
         platform: platform,
         input_mode: input_mode,
+        call_whole_genome: call_whole_genome,
+        generate_itol: version_profile == 'latest' && generate_itol,
         collated: version_profile == 'latest',
         collated_files: collated_files,
         sample_records: sample_records,
@@ -288,7 +313,7 @@ process TBPROFILER_PROFILE {
     publishDir "${normalize_output_uri(params.dap_output_uri)}/results/${sample_label}", mode: 'copy', overwrite: true, failOnError: true
 
     input:
-    tuple val(sample_id), val(sample_label), path(reads_r1, stageAs: 'input_r1/*'), val(reads_r1_sha256), path(reads_r2, stageAs: 'input_r2/*'), val(reads_r2_sha256), val(single_end), val(version_profile), val(platform)
+    tuple val(sample_id), val(sample_label), path(reads_r1, stageAs: 'input_r1/*'), val(reads_r1_sha256), path(reads_r2, stageAs: 'input_r2/*'), val(reads_r2_sha256), val(single_end), val(version_profile), val(platform), val(call_whole_genome)
 
     output:
     tuple val(sample_id), val(sample_label), path('bam/*.bam'), emit: bam
@@ -303,6 +328,7 @@ process TBPROFILER_PROFILE {
     def verify_r1 = reads_r1_sha256 ? "printf '%s  %s\\n' '${reads_r1_sha256}' '${reads_r1}' | sha256sum -c -" : 'true'
     def verify_r2 = (!single_end && reads_r2_sha256) ? "printf '%s  %s\\n' '${reads_r2_sha256}' '${reads_r2}' | sha256sum -c -" : 'true'
     def ram_gb = Math.max(2, (task.memory ? task.memory.toGiga() : 12) - 2)
+    def wgs_flag = call_whole_genome ? '--call_whole_genome' : ''
     def run_cmd = version_profile == 'latest'
         ? """
     TB_TMP="\$(mktemp -d "\${TMPDIR:-/tmp}/tbprofiler.XXXXXX")"
@@ -310,6 +336,7 @@ process TBPROFILER_PROFILE {
     if ! tb-profiler profile \\
       ${input_reads} \\
       --platform '${platform}' \\
+      ${wgs_flag} \\
       --prefix '${sample_label}' \\
       --threads ${task.cpus} \\
       --ram ${ram_gb} \\
@@ -323,6 +350,7 @@ process TBPROFILER_PROFILE {
         tb-profiler profile \\
           ${input_reads} \\
           --platform '${platform}' \\
+          ${wgs_flag} \\
           --no_delly \\
           --prefix '${sample_label}' \\
           --threads ${task.cpus} \\
@@ -387,6 +415,8 @@ process COLLECT_RUN_SUMMARY {
     val version_profile
     val platform
     val input_mode
+    val call_whole_genome
+    val generate_itol
     val sample_records
     path result_jsons, stageAs: 'input_results/*'
     path summary_script
@@ -397,17 +427,28 @@ process COLLECT_RUN_SUMMARY {
     path 'results/tbprofiler.txt', optional: true, emit: collated_txt
     path 'results/tbprofiler.variants.csv', optional: true, emit: collated_variants_csv
     path 'results/tbprofiler.variants.txt', optional: true, emit: collated_variants_txt
+    path 'results/itol/*.itol.txt', optional: true, emit: itol_annotations
 
     script:
     def expected_collated = version_profile == 'latest'
         ? ['results/tbprofiler.csv', 'results/tbprofiler.txt', 'results/tbprofiler.variants.csv', 'results/tbprofiler.variants.txt']
         : []
-    def encoded_meta = encode_summary_meta(batch_id, version_profile, platform, input_mode, sample_records, expected_collated)
+    def encoded_meta = encode_summary_meta(batch_id, version_profile, platform, input_mode, sample_records, expected_collated, call_whole_genome, generate_itol)
+    def itol_flag = generate_itol ? '--itol' : ''
+    def itol_move = generate_itol
+        ? """
+    mkdir -p results/itol
+    for itol_file in tbprofiler.*.itol.txt; do
+      [ -e "\${itol_file}" ] || continue
+      mv "\${itol_file}" "results/itol/\${itol_file}"
+    done
+        """.stripIndent()
+        : ''
     def collate_cmd = version_profile == 'latest'
         ? """
     TB_TMP="\$(mktemp -d "\${TMPDIR:-/tmp}/tbprofiler-collate.XXXXXX")"
     trap 'rm -rf "\${TB_TMP}"' EXIT
-    tb-profiler collate --prefix tbprofiler --dir input_results --format txt --temp "\${TB_TMP}"
+    tb-profiler collate --prefix tbprofiler --dir input_results --format txt --temp "\${TB_TMP}" ${itol_flag}
     tb-profiler collate --prefix tbprofiler --dir input_results --format csv --temp "\${TB_TMP}"
     mv tbprofiler.txt results/tbprofiler.txt
     mv tbprofiler.csv results/tbprofiler.csv
@@ -417,6 +458,7 @@ process COLLECT_RUN_SUMMARY {
     if [ -f tbprofiler.variants.csv ]; then
       mv tbprofiler.variants.csv results/tbprofiler.variants.csv
     fi
+    ${itol_move}
     test -s results/tbprofiler.txt
     test -s results/tbprofiler.csv
         """.stripIndent()
@@ -435,13 +477,15 @@ process COLLECT_RUN_SUMMARY {
     def expected_collated = version_profile == 'latest'
         ? ['results/tbprofiler.csv', 'results/tbprofiler.txt', 'results/tbprofiler.variants.csv', 'results/tbprofiler.variants.txt']
         : []
-    def encoded_meta = encode_summary_meta(batch_id, version_profile, platform, input_mode, sample_records, expected_collated)
+    def encoded_meta = encode_summary_meta(batch_id, version_profile, platform, input_mode, sample_records, expected_collated, call_whole_genome, generate_itol)
+    def stub_itol = generate_itol ? "mkdir -p results/itol\n    printf 'DATASET_COLORSTRIP\\n' > results/itol/tbprofiler.lineage.itol.txt" : ''
     def stub_collate = version_profile == 'latest'
         ? """
     printf 'sample\\tdrtype\\n' > results/tbprofiler.txt
     printf 'sample,drtype\\n' > results/tbprofiler.csv
     printf 'sample\\tvariant\\n' > results/tbprofiler.variants.txt
     printf 'sample,variant\\n' > results/tbprofiler.variants.csv
+    ${stub_itol}
         """.stripIndent()
         : ''
     """
@@ -461,6 +505,11 @@ workflow {
     def batchId = safe_component(params.batch_id, 'batch_id')
     def versionProfile = resolve_version_profile(params.tbprofiler_version)
     def platform = resolve_platform(params.platform, versionProfile)
+    def callWholeGenome = resolve_bool(params.call_whole_genome, false, 'call_whole_genome')
+    def generateItol = resolve_bool(params.generate_itol, true, 'generate_itol')
+    if (callWholeGenome && versionProfile == 'legacy') {
+        error "call_whole_genome requires tbprofiler_version 'latest' (legacy v3.0.8 is not supported)"
+    }
     selected_tbprofiler_image(versionProfile)
 
     def resolvedInput = resolve_input_records(batchId)
@@ -496,6 +545,7 @@ workflow {
             !record.reads_r2_uri,
             versionProfile,
             platform,
+            callWholeGenome,
         )
     }
 
@@ -508,5 +558,5 @@ workflow {
         .collect()
     summary_script = file("${projectDir}/bin/build_run_summary.py", checkIfExists: true)
 
-    COLLECT_RUN_SUMMARY(batchId, versionProfile, platform, inputMode, summary_records, result_json_files, summary_script)
+    COLLECT_RUN_SUMMARY(batchId, versionProfile, platform, inputMode, callWholeGenome, generateItol, summary_records, result_json_files, summary_script)
 }
