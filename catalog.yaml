@@ -24,3 +24,7 @@ pipelines:
     path: pipelines/tbprofiler_profile
     descriptor: pipelines/tbprofiler_profile/pipeline.yaml
     active: true
+  - id: iqtree-phylogeny
+    path: pipelines/iqtree_phylogeny
+    descriptor: pipelines/iqtree_phylogeny/pipeline.yaml
+    active: true

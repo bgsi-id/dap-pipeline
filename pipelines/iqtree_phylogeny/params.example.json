@@ -1,0 +1,8 @@
+{
+  "analysis_id": "mtb-cohort-tree-01",
+  "model": "GTR+G",
+  "bootstrap_replicates": 1000,
+  "fast_mode": false,
+  "extract_snps": true,
+  "dap_output_uri": "s3://example-workdir/phylogeny/runs/mtb-cohort-tree-01"
+}

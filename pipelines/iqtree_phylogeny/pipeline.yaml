@@ -1,0 +1,101 @@
+schema_version: "1.0"
+id: iqtree-phylogeny
+name: Phylogenetic tree (IQ-TREE)
+version: 0.1.0
+description: >-
+  Infer a maximum-likelihood phylogenetic tree from an uploaded multi-FASTA
+  alignment (plain or gzipped) using snp-sites and IQ-TREE on on-demand
+  compute (capped at 32 GB RAM), publishing Newick/IQ-TREE files and adaptive
+  SVG, PDF, and PNG tree plots (rectangular for up to 60 taxa, circular above).
+engine: nextflow
+engine_version: 26.04.6
+workflow_type: NFL
+workflow_type_version: DSL2
+entrypoint: main.nf
+tags: [nextflow, iqtree, phylogeny, tuberculosis, tree, newick]
+estimate: "Minutes for <100 isolates; 1-6 h on-demand for 1,000+ isolates"
+token_estimate: 10
+execution:
+  preferred_location: alor
+  compute_profiles: [standard, high-memory]
+data_input:
+  contract: dap-pack-manifest/v1
+  allow_project_files_only: true
+  file_inputs:
+    - id: alignment_file
+      label: Multiple sequence alignment (FASTA)
+      description: >-
+        Multi-FASTA alignment containing at least 4 unique equal-length
+        sequences (whole-genome or SNP-only, plain or gzipped).
+      parameter: alignment_uri
+      required: true
+      extensions: [.fasta, .fa, .fna, .fasta.gz, .fa.gz, .fna.gz]
+parameters:
+  - name: analysis_id
+    label: Analysis ID
+    description: Identifier for this phylogeny run (letters, digits, dot, underscore, or hyphen).
+    type: string
+    format: identifier
+    required: true
+  - name: model
+    label: Substitution model
+    description: >-
+      DNA substitution model passed to IQ-TREE. GTR+G is the fast, standard
+      default for Mycobacterium tuberculosis SNP alignments; MFP (ModelFinder)
+      is substantially slower on 1,000+ isolates.
+    type: select
+    options: [GTR+G, GTR+F+G4, HKY+G, JC+G, MFP]
+    default: GTR+G
+    required: false
+  - name: bootstrap_replicates
+    label: Ultrafast bootstrap replicates (-B)
+    description: >-
+      Number of ultrafast bootstrap replicates (0 to disable, or 1000-10000).
+      Automatically skipped when fast_mode is enabled.
+    type: integer
+    default: 1000
+    minimum: 0
+    maximum: 10000
+    required: false
+  - name: fast_mode
+    label: Fast tree search (--fast)
+    description: >-
+      Enable IQ-TREE --fast mode for rapid screening of large cohorts
+      (skips ultrafast bootstrap replicates).
+    type: boolean
+    default: false
+    required: false
+  - name: extract_snps
+    label: Extract SNP sites with invariant-site counts
+    description: >-
+      Run snp-sites on FASTA alignments to extract variable sites and pass
+      constant-site counts (-fconst A,C,G,T) to IQ-TREE for unbiased branch
+      lengths and faster runtime. Disable if the input is already SNP-only.
+    type: boolean
+    default: true
+    required: false
+  - name: invariant_sites
+    label: Manual invariant-site counts (A,C,G,T)
+    description: >-
+      Optional comma-separated constant-site counts (e.g. 750000,1450000,1450000,750000)
+      for pre-extracted SNP-only alignments. Leave blank to auto-compute from
+      whole-genome alignments.
+    type: string
+    required: false
+  - name: outgroup
+    label: Outgroup taxon ID (optional)
+    description: >-
+      Optional taxon identifier present in the alignment used to root the
+      output tree via IQ-TREE -o.
+    type: string
+    format: identifier
+    required: false
+outputs:
+  - {name: treefile, path: "results/*.treefile", media_type: text/plain}
+  - {name: newick, path: "results/*.nwk", media_type: text/plain}
+  - {name: iqtree_report, path: "results/*.iqtree", media_type: text/plain}
+  - {name: tree_svg, path: "results/*.tree.svg", media_type: image/svg+xml}
+  - {name: tree_pdf, path: "results/*.tree.pdf", media_type: application/pdf}
+  - {name: tree_png, path: "results/*.tree.png", media_type: image/png}
+  - {name: snp_alignment, path: "results/*.snps.fasta", media_type: text/plain}
+  - {name: run, path: results/run.json, media_type: application/json}
