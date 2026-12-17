@@ -74,7 +74,6 @@ jobs:
       NXF_DIST_SHA256: "182a63c74074e2dc7956ffa3c8cd59de952ed2c44394e21faf5e1736b945444c"
       NXF_DISABLE_CHECK_LATEST: "true"
       NXF_ANSI_LOG: "false"
-      NXF_HOME: "${{ runner.temp }}/nxf-home"
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-java@v4
@@ -84,7 +83,8 @@ jobs:
       - name: Install Nextflow 26.04.6
         run: |
           set -euo pipefail
-          mkdir -p "${HOME}/.local/bin" "${NXF_HOME}"
+          mkdir -p "${HOME}/.local/bin" "${RUNNER_TEMP}/nxf-home"
+          echo "NXF_HOME=${RUNNER_TEMP}/nxf-home" >> "${GITHUB_ENV}"
           curl -fsSL "https://github.com/nextflow-io/nextflow/releases/download/v${NXF_VER}/nextflow-${NXF_VER}-dist" \
             -o "${HOME}/.local/bin/nextflow"
           printf '%s  %s\n' "${NXF_DIST_SHA256}" "${HOME}/.local/bin/nextflow" | sha256sum -c -
