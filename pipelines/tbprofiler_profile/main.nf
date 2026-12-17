@@ -307,7 +307,7 @@ process TBPROFILER_PROFILE {
     cpus 4
     memory { 12.GB * task.attempt }
     time '4h'
-    publishDir "${output_uri}/results/${sample_label}", mode: 'copy', overwrite: true, failOnError: true
+    publishDir path: { "${output_uri}/results/${sample_label}" }, mode: 'copy', overwrite: true, failOnError: true
 
     input:
     tuple val(sample_id), val(sample_label), path(reads_r1, stageAs: 'input_r1/*'), val(reads_r1_sha256), path(reads_r2, stageAs: 'input_r2/*'), val(reads_r2_sha256), val(single_end), val(version_profile), val(platform), val(call_whole_genome)
@@ -406,7 +406,7 @@ process COLLECT_RUN_SUMMARY {
     container { selected_tbprofiler_image(version_profile) }
     cpus 1
     memory '2 GB'
-    publishDir "${output_uri}", mode: 'copy', overwrite: true, failOnError: true
+    publishDir path: { "${output_uri}" }, mode: 'copy', overwrite: true, failOnError: true
 
     input:
     val output_uri

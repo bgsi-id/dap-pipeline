@@ -134,6 +134,7 @@ jobs:
             "${repo_root}/pipelines/tbprofiler_profile" \
             --batch_id STUB_TBP --reads_r1_uri "${tmp}/tbp-file/in/sample...a_r1.fastq.gz" \
             --dap_output_uri "${tmp}/tbp-file/out/"
+          test -s "${tmp}/tbp-file/out/results/sample_a/results/sample_a.results.json" || failed=1
 
           # tbprofiler-profile: manifest mode with colliding preferred_label
           mkdir -p "${tmp}/tbp-pack/in"
@@ -160,6 +161,7 @@ jobs:
             "${repo_root}/pipelines/iqtree_phylogeny" \
             --analysis_id STUB_IQ --alignment_uri "${tmp}/iq/in/cohort.fasta" \
             --dap_output_uri "${tmp}/iq/out/"
+          test -s "${tmp}/iq/out/results/STUB_IQ.treefile" || failed=1
 
           # tb-phylogeny: folder mode with excluded .delly. VCF and colliding basenames
           mkdir -p "${tmp}/tbp-tree/vcfs/a" "${tmp}/tbp-tree/vcfs/b"
@@ -170,6 +172,7 @@ jobs:
             "${repo_root}/pipelines/tb_phylogeny" \
             --analysis_id STUB_TB --vcf_dir_uri "${tmp}/tbp-tree/vcfs" \
             --include_h37rv_outgroup true --dap_output_uri "${tmp}/tbp-tree/out/"
+          test -s "${tmp}/tbp-tree/out/results/STUB_TB.treefile" || failed=1
 
           exit "${failed}"
 

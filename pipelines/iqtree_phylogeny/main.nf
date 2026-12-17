@@ -174,11 +174,11 @@ process PREPARE_IQTREE_INPUT {
     memory { "${Math.min(32, 8 * task.attempt)} GB" }
     errorStrategy 'retry'
     maxRetries 2
-    publishDir "${output_uri}/results",
+    publishDir path: { "${output_uri}/results" },
         mode: 'copy',
         overwrite: true,
         failOnError: true,
-        pattern: "${analysis_id}.snps.fasta"
+        pattern: '*.snps.fasta'
 
     input:
     val output_uri
@@ -265,11 +265,11 @@ process RUN_IQTREE {
     time { params.iqtree_time }
     errorStrategy 'retry'
     maxRetries 2
-    publishDir "${output_uri}/results",
+    publishDir path: { "${output_uri}/results" },
         mode: 'copy',
         overwrite: true,
         failOnError: true,
-        pattern: "${analysis_id}.{treefile,nwk,iqtree}"
+        pattern: '*.{treefile,nwk,iqtree}'
 
     input:
     val output_uri
@@ -342,7 +342,7 @@ process RENDER_AND_SUMMARIZE {
     container params.plot_image
     cpus 1
     memory '4 GB'
-    publishDir "${output_uri}",
+    publishDir path: { "${output_uri}" },
         mode: 'copy',
         overwrite: true,
         failOnError: true
