@@ -106,9 +106,7 @@ def sanitize_sample_label(def raw) {
         return null
     }
     def cleaned = text.replaceAll(/[^A-Za-z0-9._-]+/, '_')
-    while (cleaned.contains('..')) {
-        cleaned = cleaned.replace('..', '_')
-    }
+    cleaned = cleaned.replaceAll(/\.{2,}/, '_')
     cleaned = cleaned.replaceAll(/^[^A-Za-z0-9]+/, '')
     if (!cleaned) {
         return null
@@ -190,8 +188,7 @@ def assign_sample_labels(List records) {
     }
     def seenLabels = [] as Set
     def labeled = []
-    for (int idx = 0; idx < records.size(); idx++) {
-        def rec = records[idx]
+    records.eachWithIndex { rec, idx ->
         def base = baseLabels[idx]
         if (!base) {
             error "Sample ${rec.sample_id} could not be mapped to a safe identifier"
@@ -207,7 +204,7 @@ def assign_sample_labels(List records) {
         if (!seenLabels.add(finalLabel)) {
             error "Duplicate resolved sample label: ${finalLabel}"
         }
-        labeled << (rec + [sample_label: finalLabel])
+        labeled.add(rec + [sample_label: finalLabel])
     }
     return labeled
 }

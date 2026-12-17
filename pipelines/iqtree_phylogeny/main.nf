@@ -13,8 +13,6 @@ nextflow.enable.dsl = 2
  * Processes never invoke an object-store CLI directly or embed bucket names.
  */
 
-import groovy.json.JsonOutput
-
 params.dap_input_manifest = null
 params.dap_output_uri = null
 params.alignment_uri = null
@@ -29,10 +27,6 @@ params.iqtree_max_cpus = 16
 params.iqtree_memory_gb = 32
 params.iqtree_time = '20h'
 params.on_demand_node_selector = 'karpenter.sh/capacity-type=on-demand,dap.bgsi.go.id/runtime-pool=cpu-amd64-ondemand'
-
-def ALLOWED_MODELS = ['GTR+G', 'GTR+F+G4', 'HKY+G', 'JC+G', 'MFP']
-def MAX_IQTREE_CPUS = 16
-def MAX_IQTREE_MEMORY_GB = 32
 
 
 def safe_identifier(def value, String label, boolean required = true) {
@@ -84,12 +78,11 @@ def resolve_bootstrap(def value) {
     if (value == null || !value.toString().trim()) {
         return 1000
     }
-    int count
-    try {
-        count = value.toString().trim().toInteger()
-    } catch (NumberFormatException ignored) {
+    def raw = value.toString().trim()
+    if (!raw.isInteger()) {
         error "bootstrap_replicates must be an integer (got '${value}')"
     }
+    def count = raw.toInteger()
     if (count != 0 && (count < 1000 || count > 10000)) {
         error "bootstrap_replicates must be 0 (disabled) or between 1000 and 10000 (got ${count})"
     }
@@ -123,14 +116,14 @@ def normalize_output_uri(def value) {
 
 
 def bounded_iqtree_cpus(def requested, int hardMax) {
-    int parsed = (requested == null) ? hardMax : requested.toString().trim().toInteger()
+    def parsed = (requested == null) ? hardMax : requested.toString().trim().toInteger()
     return Math.min(hardMax, Math.max(2, parsed))
 }
 
 
 def bounded_iqtree_memory_gb(def requested, int attempt, int hardMax) {
-    int cap = (requested == null) ? hardMax : requested.toString().trim().toInteger()
-    int safeCap = Math.min(hardMax, Math.max(4, cap))
+    def cap = (requested == null) ? hardMax : requested.toString().trim().toInteger()
+    def safeCap = Math.min(hardMax, Math.max(4, cap))
     return Math.min(safeCap, 16 * Math.max(1, attempt))
 }
 
@@ -416,6 +409,10 @@ workflow {
         error 'alignment_uri is required (select a project multi-FASTA alignment file)'
     }
 
+    def ALLOWED_MODELS = ['GTR+G', 'GTR+F+G4', 'HKY+G', 'JC+G', 'MFP']
+    def MAX_IQTREE_CPUS = 16
+    def MAX_IQTREE_MEMORY_GB = 32
+
     def analysisId = safe_identifier(params.analysis_id, 'analysis_id', true)
     def model = resolve_model(params.model, ALLOWED_MODELS)
     def bootstrapReplicates = resolve_bootstrap(params.bootstrap_replicates)
@@ -429,14 +426,14 @@ workflow {
     bounded_iqtree_memory_gb(params.iqtree_memory_gb, 1, MAX_IQTREE_MEMORY_GB)
 
     def metaPayload = [
-        version: '0.1.0',
+        version: '0.1.1',
         analysis_id: analysisId,
         model: model,
         bootstrap_replicates: bootstrapReplicates,
         fast_mode: fastMode,
         extract_snps: extractSnps,
     ]
-    def metaB64 = JsonOutput.toJson(metaPayload).getBytes('UTF-8').encodeBase64().toString()
+    def metaB64 = groovy.json.JsonOutput.toJson(metaPayload).getBytes('UTF-8').encodeBase64().toString()
 
     alignment_ch = file(params.alignment_uri.toString().trim(), checkIfExists: true)
     validate_script = file("${projectDir}/bin/validate_alignment.py", checkIfExists: true)

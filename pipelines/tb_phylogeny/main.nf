@@ -16,10 +16,6 @@ nextflow.enable.dsl = 2
  * Processes never invoke an object-store CLI directly or embed bucket names.
  */
 
-import groovy.json.JsonOutput
-import groovy.json.JsonSlurper
-import java.security.MessageDigest
-
 params.dap_input_manifest = null
 params.dap_output_uri = null
 params.vcf_dir_uri = null
@@ -36,12 +32,6 @@ params.iqtree_max_cpus = 16
 params.iqtree_memory_gb = 32
 params.iqtree_time = '20h'
 params.on_demand_node_selector = 'karpenter.sh/capacity-type=on-demand,dap.bgsi.go.id/runtime-pool=cpu-amd64-ondemand'
-
-def ALLOWED_MODELS = ['GTR+G', 'GTR+F+G4', 'HKY+G', 'JC+G', 'MFP']
-def MIN_SAMPLES = 4
-def MAX_IQTREE_CPUS = 16
-def MAX_IQTREE_MEMORY_GB = 32
-def H37RV_TAXON = 'H37Rv'
 
 
 def safe_identifier(def value, String label, boolean required = true) {
@@ -84,12 +74,11 @@ def resolve_min_qual(def value) {
     if (value == null || !value.toString().trim()) {
         return 30.0d
     }
-    double parsed
-    try {
-        parsed = value.toString().trim().toDouble()
-    } catch (NumberFormatException ignored) {
+    def raw = value.toString().trim()
+    if (!raw.isDouble()) {
         error "min_qual must be a non-negative number (got '${value}')"
     }
+    def parsed = raw.toDouble()
     if (Double.isNaN(parsed) || Double.isInfinite(parsed) || parsed < 0.0d) {
         error "min_qual must be a non-negative number (got '${value}')"
     }
@@ -110,12 +99,11 @@ def resolve_bootstrap(def value) {
     if (value == null || !value.toString().trim()) {
         return 1000
     }
-    int count
-    try {
-        count = value.toString().trim().toInteger()
-    } catch (NumberFormatException ignored) {
+    def raw = value.toString().trim()
+    if (!raw.isInteger()) {
         error "bootstrap_replicates must be an integer (got '${value}')"
     }
+    def count = raw.toInteger()
     if (count != 0 && (count < 1000 || count > 10000)) {
         error "bootstrap_replicates must be 0 (disabled) or between 1000 and 10000 (got ${count})"
     }
@@ -133,20 +121,20 @@ def normalize_uri(def value, String label) {
 
 
 def bounded_iqtree_cpus(def requested, int hardMax) {
-    int parsed = (requested == null) ? hardMax : requested.toString().trim().toInteger()
+    def parsed = (requested == null) ? hardMax : requested.toString().trim().toInteger()
     return Math.min(hardMax, Math.max(2, parsed))
 }
 
 
 def bounded_iqtree_memory_gb(def requested, int attempt, int hardMax) {
-    int cap = (requested == null) ? hardMax : requested.toString().trim().toInteger()
-    int safeCap = Math.min(hardMax, Math.max(4, cap))
+    def cap = (requested == null) ? hardMax : requested.toString().trim().toInteger()
+    def safeCap = Math.min(hardMax, Math.max(4, cap))
     return Math.min(safeCap, 16 * Math.max(1, attempt))
 }
 
 
 def short_hash(String text) {
-    def digest = MessageDigest.getInstance('SHA-256').digest(text.getBytes('UTF-8'))
+    def digest = java.security.MessageDigest.getInstance('SHA-256').digest(text.getBytes('UTF-8'))
     return digest.encodeHex().toString().substring(0, 8)
 }
 
@@ -200,28 +188,33 @@ def glob_existing_files(String pattern) {
 
 
 def assign_unique_labels(List rawRecords, Set reserved) {
-    def used = new LinkedHashSet(reserved)
+    def used = [] as Set
+    used.addAll(reserved)
     def assigned = []
-    for (record in rawRecords.sort { it.sort_key }) {
+    rawRecords.sort(false) { rec -> rec.sort_key }.each { record ->
         def base = sanitize_label(record.raw_label, record.sample_id)
         def candidate = base
-        int suffixIdx = 1
-        while (used.contains(candidate)) {
-            candidate = "${base}_${short_hash(record.sample_id + ':' + suffixIdx)}"
-            suffixIdx++
+        if (used.contains(candidate)) {
+            candidate = (1..(used.size() + 1024)).findResult { suffixIdx ->
+                def nextLabel = "${base}_${short_hash(record.sample_id + ':' + suffixIdx)}"
+                used.contains(nextLabel) ? null : nextLabel
+            }
+            if (!candidate) {
+                error "Unable to assign a unique sample label for '${record.sample_id}'"
+            }
         }
         used.add(candidate)
-        assigned << [
+        assigned.add([
             sample_id: record.sample_id,
             sample_label: candidate,
             vcf_uri: record.vcf_uri,
-        ]
+        ])
     }
     return assigned
 }
 
 
-def resolve_inputs(boolean includeH37Rv) {
+def resolve_inputs(boolean includeH37Rv, String h37rvTaxon) {
     def hasManifest = params.dap_input_manifest && params.dap_input_manifest.toString().trim()
     def hasFolder = params.vcf_dir_uri && params.vcf_dir_uri.toString().trim()
     if (hasManifest && hasFolder) {
@@ -234,31 +227,31 @@ def resolve_inputs(boolean includeH37Rv) {
     def rawRecords = []
     def itolFiles = []
     def jsonFiles = []
-    String inputMode
+    def inputMode = ''
 
     if (hasFolder) {
         inputMode = 'vcf_folder'
         def dirUri = normalize_uri(params.vcf_dir_uri, 'vcf_dir_uri')
         def vcfCandidates = (
             glob_existing_files("${dirUri}/**.vcf.gz") + glob_existing_files("${dirUri}/**.vcf")
-        ).findAll { is_wgs_vcf_name(it.name) }
-        for (vcfPath in vcfCandidates) {
+        ).findAll { vcfPath -> is_wgs_vcf_name(vcfPath.name) }
+        vcfCandidates.each { vcfPath ->
             def uriStr = vcfPath.toUriString()
-            rawRecords << [
+            rawRecords.add([
                 sample_id: uriStr,
                 raw_label: stem_from_vcf_name(vcfPath.name),
                 vcf_uri: uriStr,
                 sort_key: uriStr,
-            ]
+            ])
         }
         itolFiles = glob_existing_files("${dirUri}/**.itol.txt")
         jsonFiles = glob_existing_files("${dirUri}/**.results.json")
     } else {
         inputMode = 'pack_manifest'
         def manifestFile = file(params.dap_input_manifest.toString().trim(), checkIfExists: true)
-        def manifest = new JsonSlurper().parse(manifestFile)
+        def manifest = new groovy.json.JsonSlurper().parse(manifestFile)
         def samples = (manifest?.samples instanceof List) ? manifest.samples : []
-        for (sample in samples) {
+        samples.each { sample ->
             if (!sample?.id) {
                 error 'Each resolved sample in dap_input_manifest requires an id'
             }
@@ -270,16 +263,16 @@ def resolve_inputs(boolean includeH37Rv) {
                 error "Sample '${sample.id}' is missing required 'vcf' asset"
             }
             def rawLabel = (sample.source_alias ?: sample.display_name ?: sample.name ?: sample.id).toString()
-            rawRecords << [
+            rawRecords.add([
                 sample_id: sample.id.toString(),
                 raw_label: rawLabel,
                 vcf_uri: vcfUri,
                 sort_key: "${sample.id}|${vcfUri}",
-            ]
+            ])
         }
     }
 
-    def reserved = includeH37Rv ? ([H37RV_TAXON] as Set) : ([] as Set)
+    def reserved = includeH37Rv ? ([h37rvTaxon] as Set) : ([] as Set)
     def records = assign_unique_labels(rawRecords, reserved)
     return [
         input_mode: inputMode,
@@ -694,6 +687,12 @@ process RENDER_AND_SUMMARIZE {
 workflow {
     normalize_uri(params.dap_output_uri, 'dap_output_uri')
 
+    def ALLOWED_MODELS = ['GTR+G', 'GTR+F+G4', 'HKY+G', 'JC+G', 'MFP']
+    def MIN_SAMPLES = 4
+    def MAX_IQTREE_CPUS = 16
+    def MAX_IQTREE_MEMORY_GB = 32
+    def H37RV_TAXON = 'H37Rv'
+
     def analysisId = safe_identifier(params.analysis_id, 'analysis_id', true)
     def maskDrLoci = resolve_bool(params.mask_dr_loci, true, 'mask_dr_loci')
     def minQual = resolve_min_qual(params.min_qual)
@@ -706,7 +705,7 @@ workflow {
     bounded_iqtree_cpus(params.iqtree_max_cpus, MAX_IQTREE_CPUS)
     bounded_iqtree_memory_gb(params.iqtree_memory_gb, 1, MAX_IQTREE_MEMORY_GB)
 
-    def resolved = resolve_inputs(includeH37Rv)
+    def resolved = resolve_inputs(includeH37Rv, H37RV_TAXON)
     def records = resolved.records
     if (records.size() < MIN_SAMPLES) {
         error "At least ${MIN_SAMPLES} whole-genome VCF samples are required (found ${records.size()}). Note: .delly., .targets., .csq., and .sv. VCFs are skipped automatically."
@@ -721,7 +720,7 @@ workflow {
         error "outgroup '${effectiveOutgroup}' does not match any sample label${includeH37Rv ? ' or H37Rv' : ''}"
     }
 
-    boolean hasExtraMask = params.extra_mask_bed_uri != null && !params.extra_mask_bed_uri.toString().trim().isEmpty()
+    def hasExtraMask = params.extra_mask_bed_uri != null && !params.extra_mask_bed_uri.toString().trim().isEmpty()
     extra_mask_ch = hasExtraMask
         ? file(params.extra_mask_bed_uri.toString().trim(), checkIfExists: true)
         : file("${projectDir}/params.example.json", checkIfExists: true)
@@ -773,7 +772,7 @@ workflow {
         samples: records.collect { it.sample_label },
         sample_map: records.collectEntries { [(it.sample_label): it.sample_id] },
     ]
-    def metaB64 = JsonOutput.toJson(metaPayload).getBytes('UTF-8').encodeBase64().toString()
+    def metaB64 = groovy.json.JsonOutput.toJson(metaPayload).getBytes('UTF-8').encodeBase64().toString()
 
     RENDER_AND_SUMMARIZE(
         analysisId,

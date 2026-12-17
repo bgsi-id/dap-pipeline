@@ -1,7 +1,7 @@
 schema_version: "1.0"
 id: iqtree-phylogeny
 name: Phylogenetic tree (IQ-TREE)
-version: 0.1.0
+version: 0.1.1
 description: >-
   Infer a maximum-likelihood phylogenetic tree from an uploaded multi-FASTA
   alignment (plain or gzipped) using snp-sites and IQ-TREE on on-demand
