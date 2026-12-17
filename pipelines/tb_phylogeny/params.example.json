@@ -1,0 +1,10 @@
+{
+  "analysis_id": "mtb-vcf-tree-01",
+  "mask_dr_loci": true,
+  "min_qual": 30,
+  "model": "GTR+G",
+  "bootstrap_replicates": 1000,
+  "fast_mode": false,
+  "include_h37rv_outgroup": false,
+  "dap_output_uri": "s3://example-workdir/tb-phylogeny/runs/mtb-vcf-tree-01"
+}

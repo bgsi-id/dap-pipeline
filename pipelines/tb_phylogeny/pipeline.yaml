@@ -1,0 +1,138 @@
+schema_version: "1.0"
+id: tb-phylogeny
+name: TB phylogenetic tree (VCF folder / IQ-TREE)
+version: 0.1.0
+description: >-
+  Build a maximum-likelihood Mycobacterium tuberculosis phylogenetic tree from
+  a project folder of TB-Profiler whole-genome VCFs (or a governed pack of VCFs).
+  Generates per-sample consensus sequences in parallel against H37Rv (from
+  TB-Profiler v7.0.1) with a single shared PE/PPE and drug-resistance loci BED
+  mask applied identically to Illumina and ONT isolates, extracts SNP sites
+  with -fconst invariant counts, infers the tree with IQ-TREE on on-demand
+  compute (capped at 32 GB RAM), bundles iTOL annotations, and renders adaptive
+  SVG, PDF, and PNG tree plots.
+engine: nextflow
+engine_version: 26.04.6
+workflow_type: NFL
+workflow_type_version: DSL2
+entrypoint: main.nf
+tags: [nextflow, tuberculosis, tbprofiler, iqtree, phylogeny, vcf, tree, newick]
+estimate: "10-30 min for <100 isolates; 1-6 h on-demand for 1,000+ isolates"
+token_estimate: 10
+execution:
+  preferred_location: alor
+  compute_profiles: [standard, high-memory]
+inputs:
+  - role: vcf
+    label: Per-sample whole-genome VCF (H37Rv)
+    parameter: vcf
+    required: true
+data_input:
+  contract: dap-pack-manifest/v1
+  allow_project_files_only: true
+  accepted_pack_kinds: [dataset, cohort]
+  required_assets:
+    - role: vcf
+      scope: sample
+      required: true
+  file_inputs:
+    - id: vcf_folder
+      kind: folder
+      label: TB-Profiler VCF folder
+      description: >-
+        Select a project subfolder containing at least 4 per-sample whole-genome
+        VCF files (.vcf.gz or .vcf, such as TB-Profiler --call_whole_genome
+        results). Any companion *.results.json or *.itol.txt files found in the
+        folder are also used to bundle iTOL annotations.
+      parameter: vcf_dir_uri
+      required: true
+      extensions: [.vcf.gz, .vcf]
+    - id: extra_mask_bed
+      kind: file
+      label: Additional mask BED (optional)
+      description: >-
+        Optional BED file of extra H37Rv coordinates merged on top of the
+        built-in shared PE/PPE, low-mappability, and drug-resistance mask.
+      parameter: extra_mask_bed_uri
+      required: false
+      extensions: [.bed]
+parameters:
+  - name: analysis_id
+    label: Analysis ID
+    description: Identifier for this phylogeny run (letters, digits, dot, underscore, or hyphen).
+    type: string
+    format: identifier
+    required: true
+  - name: mask_dr_loci
+    label: Mask drug-resistance loci (recommended)
+    description: >-
+      Mask TB-Profiler WHO v3 drug-resistance gene coordinates together with
+      PE/PPE and low-mappability regions so convergent resistance mutations do
+      not distort tree topology. Applied identically to Illumina and ONT.
+    type: boolean
+    default: true
+    required: false
+  - name: min_qual
+    label: Minimum SNP QUAL score
+    description: >-
+      Minimum VCF QUAL threshold for homozygous/haploid ALT SNPs (records with
+      QUAL '.' are kept). Indels and heterozygous calls are always excluded.
+    type: number
+    default: 30
+    minimum: 0
+    required: false
+  - name: model
+    label: Substitution model
+    description: >-
+      DNA substitution model passed to IQ-TREE. GTR+G is the fast standard
+      default for M. tuberculosis SNP alignments; MFP (ModelFinder) is much
+      slower on 1,000+ isolates.
+    type: select
+    options: [GTR+G, GTR+F+G4, HKY+G, JC+G, MFP]
+    default: GTR+G
+    required: false
+  - name: bootstrap_replicates
+    label: Ultrafast bootstrap replicates (-B)
+    description: >-
+      Number of ultrafast bootstrap replicates (0 to disable, or 1000-10000).
+      Automatically skipped when fast_mode is enabled.
+    type: integer
+    default: 1000
+    minimum: 0
+    maximum: 10000
+    required: false
+  - name: fast_mode
+    label: Fast tree search (--fast)
+    description: >-
+      Enable IQ-TREE --fast mode for rapid screening of large cohorts
+      (skips ultrafast bootstrap replicates).
+    type: boolean
+    default: false
+    required: false
+  - name: include_h37rv_outgroup
+    label: Include masked H37Rv reference as outgroup
+    description: >-
+      Append the masked H37Rv reference sequence as taxon 'H37Rv' and use it
+      to root the tree unless a different outgroup taxon is specified.
+    type: boolean
+    default: false
+    required: false
+  - name: outgroup
+    label: Outgroup taxon ID (optional)
+    description: >-
+      Optional taxon identifier (sample label or 'H37Rv' when included) used
+      to root the output tree via IQ-TREE -o.
+    type: string
+    format: identifier
+    required: false
+outputs:
+  - {name: treefile, path: "results/*.treefile", media_type: text/plain}
+  - {name: newick, path: "results/*.nwk", media_type: text/plain}
+  - {name: iqtree_report, path: "results/*.iqtree", media_type: text/plain}
+  - {name: tree_svg, path: "results/*.tree.svg", media_type: image/svg+xml}
+  - {name: tree_pdf, path: "results/*.tree.pdf", media_type: application/pdf}
+  - {name: tree_png, path: "results/*.tree.png", media_type: image/png}
+  - {name: snp_alignment, path: "results/*.snps.fasta", media_type: text/plain}
+  - {name: shared_mask, path: results/reference/shared_mask.bed, media_type: text/plain}
+  - {name: itol_annotations, path: "results/itol/*.itol.txt", media_type: text/plain}
+  - {name: run, path: results/run.json, media_type: application/json}

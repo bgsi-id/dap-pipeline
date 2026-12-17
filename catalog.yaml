@@ -28,3 +28,8 @@ pipelines:
     path: pipelines/iqtree_phylogeny
     descriptor: pipelines/iqtree_phylogeny/pipeline.yaml
     active: true
+  - id: tb-phylogeny
+    path: pipelines/tb_phylogeny
+    descriptor: pipelines/tb_phylogeny/pipeline.yaml
+    # Enable (active: true) once dap-platform supports file_inputs kind: "folder".
+    active: false
