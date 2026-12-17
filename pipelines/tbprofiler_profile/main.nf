@@ -307,10 +307,11 @@ process TBPROFILER_PROFILE {
     cpus 4
     memory { 12.GB * task.attempt }
     time '4h'
-    publishDir "${normalize_output_uri(params.dap_output_uri)}/results/${sample_label}", mode: 'copy', overwrite: true, failOnError: true
+    publishDir "${output_uri}/results/${sample_label}", mode: 'copy', overwrite: true, failOnError: true
 
     input:
     tuple val(sample_id), val(sample_label), path(reads_r1, stageAs: 'input_r1/*'), val(reads_r1_sha256), path(reads_r2, stageAs: 'input_r2/*'), val(reads_r2_sha256), val(single_end), val(version_profile), val(platform), val(call_whole_genome)
+    val output_uri
 
     output:
     tuple val(sample_id), val(sample_label), path('bam/*.bam'), emit: bam
@@ -405,9 +406,10 @@ process COLLECT_RUN_SUMMARY {
     container { selected_tbprofiler_image(version_profile) }
     cpus 1
     memory '2 GB'
-    publishDir "${normalize_output_uri(params.dap_output_uri)}", mode: 'copy', overwrite: true, failOnError: true
+    publishDir "${output_uri}", mode: 'copy', overwrite: true, failOnError: true
 
     input:
+    val output_uri
     val batch_id
     val version_profile
     val platform
@@ -498,7 +500,7 @@ process COLLECT_RUN_SUMMARY {
 
 
 workflow {
-    normalize_output_uri(params.dap_output_uri)
+    def outputUri = normalize_output_uri(params.dap_output_uri)
     def batchId = safe_component(params.batch_id, 'batch_id')
     def versionProfile = resolve_version_profile(params.tbprofiler_version)
     def platform = resolve_platform(params.platform, versionProfile)
@@ -546,7 +548,7 @@ workflow {
         )
     }
 
-    profiled = TBPROFILER_PROFILE(sample_inputs)
+    profiled = TBPROFILER_PROFILE(sample_inputs, outputUri)
     summary_records = profiled.json
         .map { sample_id, sample_label, _json -> [sample_id: sample_id, sample_label: sample_label] }
         .collect(flat: false)
@@ -555,5 +557,5 @@ workflow {
         .collect()
     summary_script = file("${projectDir}/bin/build_run_summary.py", checkIfExists: true)
 
-    COLLECT_RUN_SUMMARY(batchId, versionProfile, platform, inputMode, callWholeGenome, generateItol, summary_records, result_json_files, summary_script)
+    COLLECT_RUN_SUMMARY(outputUri, batchId, versionProfile, platform, inputMode, callWholeGenome, generateItol, summary_records, result_json_files, summary_script)
 }

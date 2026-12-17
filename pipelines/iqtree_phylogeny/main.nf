@@ -174,13 +174,14 @@ process PREPARE_IQTREE_INPUT {
     memory { "${Math.min(32, 8 * task.attempt)} GB" }
     errorStrategy 'retry'
     maxRetries 2
-    publishDir "${normalize_output_uri(params.dap_output_uri)}/results",
+    publishDir "${output_uri}/results",
         mode: 'copy',
         overwrite: true,
         failOnError: true,
         pattern: "${analysis_id}.snps.fasta"
 
     input:
+    val output_uri
     val analysis_id
     path validated_aln
     path aln_format_file
@@ -264,13 +265,14 @@ process RUN_IQTREE {
     time { params.iqtree_time }
     errorStrategy 'retry'
     maxRetries 2
-    publishDir "${normalize_output_uri(params.dap_output_uri)}/results",
+    publishDir "${output_uri}/results",
         mode: 'copy',
         overwrite: true,
         failOnError: true,
         pattern: "${analysis_id}.{treefile,nwk,iqtree}"
 
     input:
+    val output_uri
     val analysis_id
     path iqtree_input
     path fconst_file
@@ -340,12 +342,13 @@ process RENDER_AND_SUMMARIZE {
     container params.plot_image
     cpus 1
     memory '4 GB'
-    publishDir "${normalize_output_uri(params.dap_output_uri)}",
+    publishDir "${output_uri}",
         mode: 'copy',
         overwrite: true,
         failOnError: true
 
     input:
+    val output_uri
     val analysis_id
     val meta_b64
     val model
@@ -404,7 +407,7 @@ process RENDER_AND_SUMMARIZE {
 
 
 workflow {
-    normalize_output_uri(params.dap_output_uri)
+    def outputUri = normalize_output_uri(params.dap_output_uri)
     if (!params.alignment_uri || !params.alignment_uri.toString().trim()) {
         error 'alignment_uri is required (select a project multi-FASTA alignment file)'
     }
@@ -442,6 +445,7 @@ workflow {
 
     validated = VALIDATE_ALIGNMENT(analysisId, alignment_ch, outgroup, validate_script)
     prepared = PREPARE_IQTREE_INPUT(
+        outputUri,
         analysisId,
         validated.alignment,
         validated.aln_format,
@@ -449,6 +453,7 @@ workflow {
         invariantSites,
     )
     inferred = RUN_IQTREE(
+        outputUri,
         analysisId,
         prepared.iqtree_input,
         prepared.fconst_file,
@@ -458,6 +463,7 @@ workflow {
         outgroup,
     )
     RENDER_AND_SUMMARIZE(
+        outputUri,
         analysisId,
         metaB64,
         model,

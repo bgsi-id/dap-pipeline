@@ -288,13 +288,14 @@ process PREPARE_REFERENCE {
     container params.tbprofiler_image
     cpus 1
     memory '4 GB'
-    publishDir "${normalize_uri(params.dap_output_uri, 'dap_output_uri')}/results/reference",
+    publishDir "${output_uri}/results/reference",
         mode: 'copy',
         overwrite: true,
         failOnError: true,
         pattern: 'shared_mask.bed'
 
     input:
+    val output_uri
     val analysis_id
     val mask_dr_loci
     path extra_mask, stageAs: 'extra_mask_input/*'
@@ -403,13 +404,14 @@ process EXTRACT_SNP_ALIGNMENT {
     memory { "${Math.min(32, 8 * task.attempt)} GB" }
     errorStrategy 'retry'
     maxRetries 2
-    publishDir "${normalize_uri(params.dap_output_uri, 'dap_output_uri')}/results",
+    publishDir "${output_uri}/results",
         mode: 'copy',
         overwrite: true,
         failOnError: true,
         pattern: "${analysis_id}.snps.fasta"
 
     input:
+    val output_uri
     val analysis_id
     path consensus_fastas, stageAs: 'cons/*'
     path masked_ref
@@ -478,13 +480,14 @@ process RUN_IQTREE {
     time { params.iqtree_time }
     errorStrategy 'retry'
     maxRetries 2
-    publishDir "${normalize_uri(params.dap_output_uri, 'dap_output_uri')}/results",
+    publishDir "${output_uri}/results",
         mode: 'copy',
         overwrite: true,
         failOnError: true,
         pattern: "${analysis_id}.{treefile,nwk,iqtree}"
 
     input:
+    val output_uri
     val analysis_id
     path snp_alignment
     path fconst_file
@@ -553,13 +556,14 @@ process COLLECT_ITOL_ANNOTATIONS {
     container params.tbprofiler_image
     cpus 1
     memory '2 GB'
-    publishDir "${normalize_uri(params.dap_output_uri, 'dap_output_uri')}",
+    publishDir "${output_uri}",
         mode: 'copy',
         overwrite: true,
         failOnError: true,
         pattern: 'results/itol/*.itol.txt'
 
     input:
+    val output_uri
     val analysis_id
     path existing_itol, stageAs: 'in_itol/*'
     val has_existing_itol
@@ -617,12 +621,13 @@ process RENDER_AND_SUMMARIZE {
     container params.plot_image
     cpus 1
     memory '4 GB'
-    publishDir "${normalize_uri(params.dap_output_uri, 'dap_output_uri')}",
+    publishDir "${output_uri}",
         mode: 'copy',
         overwrite: true,
         failOnError: true
 
     input:
+    val output_uri
     val analysis_id
     val meta_b64
     val model
@@ -685,7 +690,7 @@ process RENDER_AND_SUMMARIZE {
 
 
 workflow {
-    normalize_uri(params.dap_output_uri, 'dap_output_uri')
+    def outputUri = normalize_uri(params.dap_output_uri, 'dap_output_uri')
 
     def ALLOWED_MODELS = ['GTR+G', 'GTR+F+G4', 'HKY+G', 'JC+G', 'MFP']
     def MIN_SAMPLES = 4
@@ -730,14 +735,15 @@ workflow {
     iqtree_summary_helper = file("${projectDir}/../iqtree_phylogeny/bin/build_run_summary.py", checkIfExists: true)
     summary_script = file("${projectDir}/bin/build_run_summary.py", checkIfExists: true)
 
-    ref = PREPARE_REFERENCE(analysisId, maskDrLoci, extra_mask_ch, hasExtraMask, prep_ref_script)
+    ref = PREPARE_REFERENCE(outputUri, analysisId, maskDrLoci, extra_mask_ch, hasExtraMask, prep_ref_script)
 
     sample_ch = Channel.fromList(records).map { rec ->
         tuple(rec.sample_id, rec.sample_label, file(rec.vcf_uri, checkIfExists: true))
     }
     cons = BUILD_CONSENSUS(sample_ch, ref.ref_fasta, ref.ref_fai, ref.shared_mask, ref.chrom_name, minQual)
-    snps = EXTRACT_SNP_ALIGNMENT(analysisId, cons.consensus.collect(), ref.masked_ref, includeH37Rv)
+    snps = EXTRACT_SNP_ALIGNMENT(outputUri, analysisId, cons.consensus.collect(), ref.masked_ref, includeH37Rv)
     inferred = RUN_IQTREE(
+        outputUri,
         analysisId,
         snps.snp_alignment,
         snps.fconst_file,
@@ -751,6 +757,7 @@ workflow {
     def hasJson = !resolved.json_files.isEmpty()
     def dummyFile = file("${projectDir}/params.example.json", checkIfExists: true)
     itol = COLLECT_ITOL_ANNOTATIONS(
+        outputUri,
         analysisId,
         hasItol ? resolved.itol_files : [dummyFile],
         hasItol,
@@ -775,6 +782,7 @@ workflow {
     def metaB64 = groovy.json.JsonOutput.toJson(metaPayload).getBytes('UTF-8').encodeBase64().toString()
 
     RENDER_AND_SUMMARIZE(
+        outputUri,
         analysisId,
         metaB64,
         model,

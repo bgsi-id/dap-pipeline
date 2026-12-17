@@ -76,7 +76,7 @@ jobs:
       NXF_ANSI_LOG: "false"
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
@@ -110,13 +110,30 @@ jobs:
           mkdir -p "${tmp}"
           printf 'executor {\n  cpus = 32\n  memory = "64 GB"\n}\n' > "${tmp}/stub.config"
 
+          failed=0
+          run_stub() {
+            local label="$1"
+            local workdir="$2"
+            local expected="$3"
+            local pipeline="$4"
+            shift 4
+            echo "=== stub-run: ${label} ==="
+            if (cd "${workdir}" && nextflow -c "${tmp}/stub.config" run "${pipeline}" -stub-run "$@") && test -s "${expected}"; then
+              echo "PASS: ${label}"
+            else
+              echo "::error::Stub-run failed: ${label}"
+              [ -f "${workdir}/.nextflow.log" ] && tail -n 40 "${workdir}/.nextflow.log"
+              failed=1
+            fi
+          }
+
           # tbprofiler-profile: single-end project file mode
-          mkdir -p "${tmp}/tbp-file/in" "${tmp}/tbp-file/work"
+          mkdir -p "${tmp}/tbp-file/in"
           printf '@r1\nACGT\n+\nIIII\n' | gzip -c > "${tmp}/tbp-file/in/sample...a_r1.fastq.gz"
-          (cd "${tmp}/tbp-file" && nextflow -c "${tmp}/stub.config" run "${repo_root}/pipelines/tbprofiler_profile" \
-            -stub-run --batch_id STUB_TBP --reads_r1_uri "${tmp}/tbp-file/in/sample...a_r1.fastq.gz" \
-            --dap_output_uri "${tmp}/tbp-file/out")
-          test -s "${tmp}/tbp-file/out/results/run.json"
+          run_stub "tbprofiler-profile (file)" "${tmp}/tbp-file" "${tmp}/tbp-file/out/results/run.json" \
+            "${repo_root}/pipelines/tbprofiler_profile" \
+            --batch_id STUB_TBP --reads_r1_uri "${tmp}/tbp-file/in/sample...a_r1.fastq.gz" \
+            --dap_output_uri "${tmp}/tbp-file/out/"
 
           # tbprofiler-profile: manifest mode with colliding preferred_label
           mkdir -p "${tmp}/tbp-pack/in"
@@ -128,28 +145,33 @@ jobs:
             {"id":"id-2","source_alias":"DUP..1","assets":[{"role":"fastq_r1","access_uri":"${tmp}/tbp-pack/in/s2.fastq.gz"}]}
           ]}
           EOF
-          (cd "${tmp}/tbp-pack" && nextflow -c "${tmp}/stub.config" run "${repo_root}/pipelines/tbprofiler_profile" \
-            -stub-run --batch_id STUB_PACK --dap_input_manifest "${tmp}/tbp-pack/manifest.json" \
-            --dap_output_uri "${tmp}/tbp-pack/out")
-          test -s "${tmp}/tbp-pack/out/results/run.json"
+          run_stub "tbprofiler-profile (pack)" "${tmp}/tbp-pack" "${tmp}/tbp-pack/out/results/run.json" \
+            "${repo_root}/pipelines/tbprofiler_profile" \
+            --batch_id STUB_PACK --dap_input_manifest "${tmp}/tbp-pack/manifest.json" \
+            --dap_output_uri "${tmp}/tbp-pack/out"
+          if [ -s "${tmp}/tbp-pack/out/results/run.json" ]; then
+            python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); labels = d["samples"]; assert len(labels) == 2 and len(set(labels)) == 2 and all(x.startswith("DUP_1_") for x in labels), labels' "${tmp}/tbp-pack/out/results/run.json" || failed=1
+          fi
 
           # iqtree-phylogeny: alignment mode
           mkdir -p "${tmp}/iq/in"
           printf '>S1\nACGT\n>S2\nACGA\n>S3\nTCGT\n>S4\nTCGA\n' > "${tmp}/iq/in/cohort.fasta"
-          (cd "${tmp}/iq" && nextflow -c "${tmp}/stub.config" run "${repo_root}/pipelines/iqtree_phylogeny" \
-            -stub-run --analysis_id STUB_IQ --alignment_uri "${tmp}/iq/in/cohort.fasta" \
-            --dap_output_uri "${tmp}/iq/out")
-          test -s "${tmp}/iq/out/results/run.json"
+          run_stub "iqtree-phylogeny" "${tmp}/iq" "${tmp}/iq/out/results/run.json" \
+            "${repo_root}/pipelines/iqtree_phylogeny" \
+            --analysis_id STUB_IQ --alignment_uri "${tmp}/iq/in/cohort.fasta" \
+            --dap_output_uri "${tmp}/iq/out/"
 
           # tb-phylogeny: folder mode with excluded .delly. VCF and colliding basenames
           mkdir -p "${tmp}/tbp-tree/vcfs/a" "${tmp}/tbp-tree/vcfs/b"
           touch "${tmp}/tbp-tree/vcfs/a/S1.vcf.gz" "${tmp}/tbp-tree/vcfs/b/S1.vcf.gz" \
             "${tmp}/tbp-tree/vcfs/S2.vcf.gz" "${tmp}/tbp-tree/vcfs/S3.vcf.gz" \
             "${tmp}/tbp-tree/vcfs/S1.delly.vcf.gz"
-          (cd "${tmp}/tbp-tree" && nextflow -c "${tmp}/stub.config" run "${repo_root}/pipelines/tb_phylogeny" \
-            -stub-run --analysis_id STUB_TB --vcf_dir_uri "${tmp}/tbp-tree/vcfs" \
-            --include_h37rv_outgroup true --dap_output_uri "${tmp}/tbp-tree/out")
-          test -s "${tmp}/tbp-tree/out/results/run.json"
+          run_stub "tb-phylogeny" "${tmp}/tbp-tree" "${tmp}/tbp-tree/out/results/run.json" \
+            "${repo_root}/pipelines/tb_phylogeny" \
+            --analysis_id STUB_TB --vcf_dir_uri "${tmp}/tbp-tree/vcfs" \
+            --include_h37rv_outgroup true --dap_output_uri "${tmp}/tbp-tree/out/"
+
+          exit "${failed}"
 
   # --------------------------------------------------------------- tests
   tests:
