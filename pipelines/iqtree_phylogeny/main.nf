@@ -307,6 +307,7 @@ process RUN_IQTREE {
     FCONST="\$(tr -d '[:space:]' < '${fconst_file}')"
     IQTREE_ARGS=(
       -s '${iqtree_input}'
+      -st DNA
       -m '${model}'
       -T AUTO
       --threads-max "${task.cpus}"
