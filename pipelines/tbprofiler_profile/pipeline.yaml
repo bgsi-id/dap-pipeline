@@ -1,13 +1,17 @@
 schema_version: "1.0"
 id: tbprofiler-profile
 name: TB-Profiler resistance and lineage profiling
-version: 0.4.1
+version: 0.4.2
 description: >-
   Detect Mycobacterium tuberculosis drug resistance and lineage from
   Illumina short-read or Oxford Nanopore (ONT) / PacBio long-read WGS FASTQ
   (from either a governed dataset/cohort pack or uploaded project FASTQ files)
   using TB-Profiler, with selectable latest (v7.0.1 WHO v3 catalogue + batch
-  collate) or legacy (v3.0.8) engine versions.
+  collate) or legacy (v3.0.8) engine versions. After a run finishes, open
+  results/qc_summary.csv first (checks depth so empty or low-coverage reads
+  are flagged instead of being misread as Susceptible), then
+  results/tbprofiler.csv or results/<sample>/results/<sample>.results.csv
+  (all previewable inline in My Data).
 engine: nextflow
 engine_version: 26.04.6
 workflow_type: NFL
@@ -60,24 +64,28 @@ data_input:
 parameters:
   - name: batch_id
     label: Batch ID
-    description: Identifier for this profiling batch (letters, digits, dot, underscore, or hyphen).
+    description: >-
+      Short label for this run, e.g. RSPI_202612_BATCH1 (letters, digits, dot,
+      underscore, or hyphen; no spaces).
     type: string
     format: identifier
     required: true
   - name: sample_name
     label: Sample name (optional, uploaded FASTQ mode)
     description: >-
-      Optional sample identifier used when running directly on uploaded project
-      FASTQ files. If omitted, derived automatically from the R1 filename.
+      Optional sample label used when running directly on uploaded project
+      FASTQ files, e.g. ISO_001. Leave blank to derive automatically from the
+      R1 filename (trailing _R1 / .fastq.gz is stripped).
     type: string
     format: identifier
     required: false
   - name: tbprofiler_version
     label: TB-Profiler version
     description: >-
-      Use latest (v7.0.1 with WHO v3 2026 drug-resistance catalogue, cohort
-      collate summary, and Illumina/Nanopore/PacBio support) or legacy (v3.0.8
-      with 2020 tbdb catalogue for retrospective reproducibility).
+      Recommended: latest (v7.0.1, WHO v3 2026 catalogue, combined batch table,
+      whole-genome VCF option, iTOL tracks, and Illumina/ONT/PacBio). Use
+      legacy (v3.0.8, 2020 tbdb catalogue, Illumina/ONT only, no batch collate
+      or whole-genome VCF) only when reproducing older analyses.
     type: select
     options: [latest, legacy]
     default: latest
@@ -85,9 +93,9 @@ parameters:
   - name: platform
     label: Sequencing platform
     description: >-
-      Sequencing platform for input FASTQ reads (illumina for paired/single-end
-      short reads; nanopore for Oxford Nanopore ONT long reads; pacbio for
-      PacBio long reads, latest only).
+      Sequencing platform of the input FASTQ reads: illumina (paired or
+      single-end short reads), nanopore (Oxford Nanopore ONT long reads, R1
+      only), or pacbio (PacBio long reads, R1 only, latest version only).
     type: select
     options: [illumina, nanopore, pacbio]
     default: illumina
@@ -95,17 +103,18 @@ parameters:
   - name: call_whole_genome
     label: Call whole-genome variants (for phylogeny)
     description: >-
-      Enable --call_whole_genome across the full H37Rv chromosome (latest v7.0.1
-      only) so output VCFs are suitable for downstream phylogenetic trees. Leave
-      disabled for faster routine resistance/lineage profiling.
+      Turn ON if you plan to build a phylogenetic tree from this run's VCF
+      outputs (latest v7.0.1 only). Keep OFF for faster routine
+      drug-resistance and lineage profiling.
     type: boolean
     default: false
     required: false
   - name: generate_itol
     label: Generate iTOL annotation files
     description: >-
-      Pass --itol to tb-profiler collate (latest v7.0.1 only) to emit lineage
-      and drug-resistance annotation .txt files under results/itol/ for iTOL.
+      Leave ON (recommended, latest v7.0.1 only) to export lineage and
+      drug-resistance color tracks under results/itol/ ready to drag onto a
+      phylogenetic tree in iTOL.
     type: boolean
     default: true
     required: false
@@ -121,4 +130,5 @@ outputs:
   - {name: collated_variants_csv, path: results/tbprofiler.variants.csv, media_type: text/csv}
   - {name: collated_variants_txt, path: results/tbprofiler.variants.txt, media_type: text/tab-separated-values}
   - {name: itol_annotations, path: "results/itol/*.itol.txt", media_type: text/plain}
+  - {name: qc_summary, path: results/qc_summary.csv, media_type: text/csv}
   - {name: run, path: results/run.json, media_type: application/json}

@@ -422,6 +422,7 @@ process COLLECT_RUN_SUMMARY {
 
     output:
     path 'results/run.json', emit: run_json
+    path 'results/qc_summary.csv', emit: qc_summary
     path 'results/tbprofiler.csv', optional: true, emit: collated_csv
     path 'results/tbprofiler.txt', optional: true, emit: collated_txt
     path 'results/tbprofiler.variants.csv', optional: true, emit: collated_variants_csv
@@ -462,6 +463,7 @@ process COLLECT_RUN_SUMMARY {
     test -s results/tbprofiler.csv
         """.stripIndent()
         : ''
+    def collated_arg = version_profile == 'latest' ? '--collated-csv results/tbprofiler.csv' : ''
     """
     set -euo pipefail
     mkdir -p results
@@ -469,6 +471,8 @@ process COLLECT_RUN_SUMMARY {
     python3 '${summary_script}' \
       --meta-b64 '${encoded_meta}' \
       --results-dir input_results \
+      ${collated_arg} \
+      --qc-csv results/qc_summary.csv \
       --output results/run.json
     """
 
@@ -487,6 +491,7 @@ process COLLECT_RUN_SUMMARY {
     ${stub_itol}
         """.stripIndent()
         : ''
+    def collated_arg = version_profile == 'latest' ? '--collated-csv results/tbprofiler.csv' : ''
     """
     set -euo pipefail
     mkdir -p results
@@ -494,6 +499,8 @@ process COLLECT_RUN_SUMMARY {
     python3 '${summary_script}' \
       --meta-b64 '${encoded_meta}' \
       --results-dir input_results \
+      ${collated_arg} \
+      --qc-csv results/qc_summary.csv \
       --output results/run.json
     """
 }
