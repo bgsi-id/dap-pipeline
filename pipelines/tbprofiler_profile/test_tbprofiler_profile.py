@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import base64
+import csv
 import importlib.util
 import json
 import re
@@ -32,7 +34,7 @@ def test_pipeline_descriptor_contract():
     descriptor = yaml.safe_load(PIPELINE_YAML.read_text(encoding="utf-8"))
 
     assert descriptor["id"] == "tbprofiler-profile"
-    assert descriptor["version"] == "0.4.1"
+    assert descriptor["version"] == "0.4.2"
     assert descriptor["engine"] == "nextflow"
     assert descriptor["entrypoint"] == "main.nf"
     assert descriptor["execution"]["compute_profiles"] == ["standard", "high-memory"]
@@ -85,6 +87,7 @@ def test_pipeline_descriptor_contract():
         "collated_variants_csv": "results/tbprofiler.variants.csv",
         "collated_variants_txt": "results/tbprofiler.variants.txt",
         "itol_annotations": "results/itol/*.itol.txt",
+        "qc_summary": "results/qc_summary.csv",
         "run": "results/run.json",
     }
 
@@ -124,7 +127,7 @@ def test_nextflow_config_declares_nf_amazon_and_both_images():
     config_text = NEXTFLOW_CONFIG.read_text(encoding="utf-8")
 
     assert re.search(r"plugins\s*\{\s*id\s+'nf-amazon@3\.9\.2'\s*\}", config_text)
-    assert "version = '0.4.1'" in config_text
+    assert "version = '0.4.2'" in config_text
     assert "params.tbprofiler_image = 'quay.io/biocontainers/tb-profiler:7.0.1--pyhdfd78af_0'" in config_text
     assert "params.tbprofiler_legacy_image = 'quay.io/biocontainers/tb-profiler:3.0.8--pypyh5e36f6f_0'" in config_text
 
@@ -275,12 +278,14 @@ def test_build_run_summary_extracts_v7_latest_metadata_and_sorts_samples(tmp_pat
         "RSPI_ONT_01": "uuid-1",
         "RS_PERSAHABATAN_01": "uuid-2",
     }
-    assert report["sample_summaries"]["RSPI_ONT_01"] == {
-        "sample_id": "uuid-1",
-        "drtype": "MDR-TB",
-        "main_lineage": "lineage2",
-        "sub_lineage": "lineage2.2.1",
-    }
+    rspi = report["sample_summaries"]["RSPI_ONT_01"]
+    assert rspi["sample_id"] == "uuid-1"
+    assert rspi["drtype"] == "MDR-TB"
+    assert rspi["reported_drtype"] == "MDR-TB"
+    assert rspi["main_lineage"] == "lineage2"
+    assert rspi["sub_lineage"] == "lineage2.2.1"
+    assert rspi["qc_status"] == "UNKNOWN"
+    assert report["qc_summary"] == {"pass": 0, "warn": 0, "fail": 0, "unknown": 2}
 
 
 def test_build_run_summary_extracts_v3_legacy_metadata(tmp_path):
@@ -319,12 +324,119 @@ def test_build_run_summary_extracts_v3_legacy_metadata(tmp_path):
     assert report["tbprofiler_version"] == "3.0.8"
     assert report["db_version"] == {"name": "tbdb", "commit": "a2a234b"}
     assert report["collated"] is False
-    assert report["sample_summaries"]["LEGACY_01"] == {
-        "sample_id": "uuid-legacy",
-        "drtype": "Susceptible",
-        "main_lineage": "lineage1",
-        "sub_lineage": "lineage1.1",
+    legacy = report["sample_summaries"]["LEGACY_01"]
+    assert legacy["sample_id"] == "uuid-legacy"
+    assert legacy["drtype"] == "Susceptible"
+    assert legacy["reported_drtype"] == "Susceptible"
+    assert legacy["main_lineage"] == "lineage1"
+    assert legacy["sub_lineage"] == "lineage1.1"
+    assert legacy["qc_status"] == "UNKNOWN"
+    assert report["qc_summary"] == {"pass": 0, "warn": 0, "fail": 0, "unknown": 1}
+
+
+def test_build_run_summary_flags_low_coverage_and_writes_qc_csv(tmp_path):
+    summary_mod = _load_script_module(SUMMARY_SCRIPT, "build_run_summary_qc_test")
+    results_dir = tmp_path / "input_results"
+    results_dir.mkdir()
+
+    for label, drtype in (
+        ("EMPTY_01", "Susceptible"),
+        ("LOW_02", "Susceptible"),
+        ("WARN_03", "Susceptible"),
+        ("OK_04", "MDR-TB"),
+    ):
+        (results_dir / f"{label}.results.json").write_text(
+            json.dumps({"id": label, "drtype": drtype, "main_lineage": "lineage2"}),
+            encoding="utf-8",
+        )
+    # Missing id exercises filename suffix stripping without str.removesuffix
+    (results_dir / "FALLBACK_05.results.json").write_text(
+        json.dumps(
+            {
+                "drtype": "Susceptible",
+                "qc": {
+                    "num_reads_mapped": 0,
+                    "percent_reads_mapped": 0.0,
+                    "target_qc": [{"median_depth": 0}, {"median_depth": 0}],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    collated_csv = tmp_path / "tbprofiler.csv"
+    collated_csv.write_text(
+        "sample,target_median_depth,pct_reads_mapped,num_reads_mapped\n"
+        "EMPTY_01,0.0,0.0,0\n"
+        "LOW_02,5.2,40.0,1200\n"
+        "WARN_03,18.5,85.0,50000\n"
+        "OK_04,62.0,98.4,250000\n",
+        encoding="utf-8",
+    )
+
+    meta = {
+        "batch_id": "qc-check",
+        "version_profile": "latest",
+        "platform": "illumina",
+        "collated": True,
+        "collated_files": ["results/tbprofiler.csv"],
+        "sample_records": [
+            {"sample_id": f"id-{i}", "sample_label": lbl}
+            for i, lbl in enumerate(("EMPTY_01", "LOW_02", "WARN_03", "OK_04", "FALLBACK_05"), 1)
+        ],
     }
+    meta_b64 = base64.b64encode(json.dumps(meta).encode("utf-8")).decode("ascii")
+    out_json = tmp_path / "results" / "run.json"
+    out_csv = tmp_path / "results" / "qc_summary.csv"
+
+    assert (
+        summary_mod.main(
+            [
+                "--meta-b64",
+                meta_b64,
+                "--results-dir",
+                str(results_dir),
+                "--collated-csv",
+                str(collated_csv),
+                "--qc-csv",
+                str(out_csv),
+                "--output",
+                str(out_json),
+            ]
+        )
+        == 0
+    )
+
+    report = json.loads(out_json.read_text(encoding="utf-8"))
+    assert report["qc_summary"] == {"pass": 1, "warn": 1, "fail": 3, "unknown": 0}
+    assert report["sample_summaries"]["EMPTY_01"]["drtype"] == "Susceptible"
+    assert (
+        report["sample_summaries"]["EMPTY_01"]["reported_drtype"]
+        == "QC_FAIL (unreliable - raw: Susceptible)"
+    )
+    assert report["sample_summaries"]["LOW_02"]["qc_status"] == "FAIL"
+    assert report["sample_summaries"]["WARN_03"]["qc_status"] == "WARN"
+    assert report["sample_summaries"]["OK_04"]["qc_status"] == "PASS"
+    assert report["sample_summaries"]["FALLBACK_05"]["qc_status"] == "FAIL"
+
+    with out_csv.open("r", encoding="utf-8", newline="") as handle:
+        rows = {row["sample"]: row for row in csv.DictReader(handle)}
+    assert set(rows.keys()) == {"EMPTY_01", "LOW_02", "WARN_03", "OK_04", "FALLBACK_05"}
+    assert rows["EMPTY_01"]["qc_status"] == "FAIL"
+    assert "Do not interpret" in rows["EMPTY_01"]["qc_note"]
+    assert rows["OK_04"]["target_median_depth"] == "62.00"
+
+
+def test_build_run_summary_is_python_36_compatible():
+    source = SUMMARY_SCRIPT.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(SUMMARY_SCRIPT), feature_version=(3, 6))
+    attrs = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+    assert "removesuffix" not in attrs
+    assert "removeprefix" not in attrs
+    assert not any(
+        isinstance(node, ast.ImportFrom) and node.module == "__future__"
+        for node in ast.walk(tree)
+    )
 
 
 def test_readme_documents_dual_versions_platforms_and_collate():

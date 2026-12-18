@@ -135,6 +135,7 @@ jobs:
             --batch_id STUB_TBP --reads_r1_uri "${tmp}/tbp-file/in/sample...a_r1.fastq.gz" \
             --dap_output_uri "${tmp}/tbp-file/out/"
           test -s "${tmp}/tbp-file/out/results/sample_a/results/sample_a.results.json" || failed=1
+          test -s "${tmp}/tbp-file/out/results/qc_summary.csv" || failed=1
 
           # tbprofiler-profile: manifest mode with colliding preferred_label
           mkdir -p "${tmp}/tbp-pack/in"
