@@ -59,6 +59,22 @@ retry.
 future sample-level phased consequence pass must operate on the original
 sample calls and is a separate fact from this cohort site annotation.
 
+## Which calls are stored
+
+`variant_call` holds one row per sample and variant, so it is the table that grows with every sample.
+By default (`call_filter=known_common`) `LOAD_VARIANTS` skips a call when its site is already annotated
+in the pack and has no row in `variant_annotation_detail`, that is, the site is common and not a
+ClinVar P/LP or SpliceAI hit. The findings queries only return sites with a detail row, so their output
+does not change. Sites not yet annotated are always kept. On one production sample (5.05M calls) about
+93% of calls were known-common. The load receipt records `calls_in_parquet` and `calls_loaded`.
+
+The full per-sample call set stays in the published Parquet under `ingestion/`. Set `call_filter=none`
+to load every call, as before. Calls at common sites are not in ClickHouse, so a variant's cohort-calls
+view lists carriers only for sites that have detail.
+
+`variant_id` and the other large columns use ZSTD. The loaders apply this to existing tables with
+codec-only `ALTER` statements; old parts are recompressed when ClickHouse merges them.
+
 ## Inputs
 
 The normal dap-runtime input is `urn:bgsi:dap:resolved-inputs:1`: one or more
