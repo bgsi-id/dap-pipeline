@@ -68,8 +68,9 @@ ClinVar P/LP or SpliceAI hit. The findings queries only return sites with a deta
 does not change. Sites not yet annotated are always kept. On one production sample (5.05M calls) about
 93% of calls were known-common. The load receipt records `calls_in_parquet` and `calls_loaded`.
 
-The full per-sample call set stays in the published Parquet under `ingestion/`. Set `call_filter=none`
-to load every call, as before. Calls at common sites are not in ClickHouse, so a variant's cohort-calls
+The full per-sample call set stays in the published Parquet under `ingestion/`. Running Nextflow by
+hand with `--call_filter none` loads every call, as before. It is deliberately not in `pipeline.yaml`:
+a DAP user could otherwise switch the storage saving off from the run form. Calls at common sites are not in ClickHouse, so a variant's cohort-calls
 view lists carriers only for sites that have detail.
 
 `variant_id` and the other large columns use ZSTD. The loaders apply this to existing tables with

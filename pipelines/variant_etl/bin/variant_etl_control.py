@@ -146,7 +146,11 @@ ORDER BY (sample_id, source_sha256);
             ).strip()
             or 0
         )
-        if int(already or 0) == 0 or (expected_alt_calls > 0 and existing_calls == 0):
+        # Retry a ledgered sample with no calls only when nothing is filtered: with known_common a
+        # sample whose calls are all at common sites legitimately ends with zero rows, and would
+        # otherwise be re-read from S3 and re-ledgered on every rerun.
+        recover_empty = args.call_filter == "none" and expected_alt_calls > 0 and existing_calls == 0
+        if int(already or 0) == 0 or recover_empty:
             call_count = 0
             call_error = None
             for attempt in range(1, 13):
@@ -176,7 +180,7 @@ ORDER BY (sample_id, source_sha256);
                     f"ClickHouse observed 0 calls from {call_source}, but manifest expected {expected_alt_calls} alt_calls"
                 )
 
-            common_filter = ""
+            common_join = ""
             if args.call_filter == "known_common" and int(sql(
                 client, args.clickhouse_url, args.database,
                 f"SELECT count() FROM system.tables WHERE database = '{args.database}' "
@@ -186,20 +190,23 @@ ORDER BY (sample_id, source_sha256);
                 # pipeline only gives a site detail when it is rare, a ClinVar P/LP hit or a
                 # SpliceAI hit, and the findings queries only ever return sites with a detail row.
                 # Sites not yet annotated are kept, so a site is never dropped on a guess.
-                # Every id set below is bounded by this one sample's sites.
-                sample_ids_sql = f"SELECT variant_id FROM s3('{call_source}', 'Parquet')"
+                # Joins rather than IN/NOT IN: those build in-memory sets of every id (2.6 GiB peak
+                # for a 5M-call sample, against the 2.8 GB query cap), joins honour the
+                # grace_hash / max_bytes_in_join settings in sql() and stay near 1 GiB.
+                # The complete side is bounded to this sample's sites by the SEMI JOIN.
                 pack = args.annotation_pack.replace("'", "''")
-                common_filter = f"""
-  WHERE variant_id NOT IN
+                common_join = f"""
+LEFT ANTI JOIN
+(
+  SELECT c.variant_id AS variant_id
+  FROM {args.database}.{args.completion_table} AS c
+  LEFT SEMI JOIN (SELECT variant_id FROM s3('{call_source}', 'Parquet')) AS i ON c.variant_id = i.variant_id
+  LEFT ANTI JOIN
   (
-    SELECT variant_id FROM {args.database}.{args.completion_table}
-    WHERE annotation_pack = '{pack}' AND variant_id IN ({sample_ids_sql})
-      AND variant_id NOT IN
-      (
-        SELECT variant_id FROM {args.database}.variant_annotation_detail
-        WHERE annotation_pack = '{pack}' AND variant_id IN ({sample_ids_sql})
-      )
-  )"""
+    SELECT variant_id FROM {args.database}.variant_annotation_detail WHERE annotation_pack = '{pack}'
+  ) AS d ON c.variant_id = d.variant_id
+  WHERE c.annotation_pack = '{pack}'
+) AS common ON s.variant_id = common.variant_id"""
             if call_count:
                 sql(
                     client,
@@ -214,8 +221,8 @@ FROM
   -- aliased s3() table function inserts blank rows (every key empty, ReplacingMergeTree
   -- then collapses them to one), so the sample loads with no calls.
   SELECT release_id,batch_id,sample_id,variant_id,alt_dosage,genotype,zygosity,phased,phase_set,dp,gq,ad_ref,ad_alt,vaf,qual,filter
-  FROM s3('{call_source}', 'Parquet'){common_filter}
-) AS s
+  FROM s3('{call_source}', 'Parquet')
+) AS s{common_join}
 LEFT ANTI JOIN
 (
   SELECT release_id, sample_id, variant_id
@@ -731,13 +738,6 @@ ENGINE = ReplacingMergeTree(completed_at) ORDER BY (annotation_pack, variant_id)
     with httpx.Client(timeout=httpx.Timeout(600, connect=5), trust_env=False) as client:
         for statement in ddl:
             sql(client, args.clickhouse_url, args.database, statement)
-        # Codec-only ALTERs are metadata changes; existing parts are recompressed by merges.
-        for table in (base_table, detail_table, serving_table, completion_table):
-            sql(client, args.clickhouse_url, args.database,
-                f"ALTER TABLE {table} MODIFY COLUMN variant_id CODEC(ZSTD(1))")
-        for table in (detail_table, serving_table):
-            sql(client, args.clickhouse_url, args.database,
-                f"ALTER TABLE {table} MODIFY COLUMN transcript_records_json CODEC(ZSTD(1))")
         for column, column_type in base_columns.items():
             sql(client, args.clickhouse_url, args.database,
                 f"ALTER TABLE {base_table} ADD COLUMN IF NOT EXISTS {column} {column_type}")
@@ -747,6 +747,15 @@ ENGINE = ReplacingMergeTree(completed_at) ORDER BY (annotation_pack, variant_id)
         for column, column_type in serving_columns.items():
             sql(client, args.clickhouse_url, args.database,
                 f"ALTER TABLE {serving_table} ADD COLUMN IF NOT EXISTS {column} {column_type}")
+        # Codec-only ALTERs are metadata changes; existing parts are recompressed by merges.
+        # They run after the ADD COLUMNs: a table created before transcript_records_json existed
+        # has no such column to modify until it is added above.
+        for table in (base_table, detail_table, serving_table, completion_table):
+            sql(client, args.clickhouse_url, args.database,
+                f"ALTER TABLE {table} MODIFY COLUMN variant_id CODEC(ZSTD(1))")
+        for table in (detail_table, serving_table):
+            sql(client, args.clickhouse_url, args.database,
+                f"ALTER TABLE {table} MODIFY COLUMN transcript_records_json CODEC(ZSTD(1))")
         base_count = send_json_rows(client, args.clickhouse_url, args.database, base_table, base_rows())
         # This projection makes every base site immediately visible to the API
         # and also acts as the annotation-pack anti-join authority.
