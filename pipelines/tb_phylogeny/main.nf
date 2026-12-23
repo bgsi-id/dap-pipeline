@@ -602,7 +602,7 @@ process BUILD_CONSENSUS {
       (gzip -dc '${sample_lowcov}' 2>/dev/null || cat '${sample_lowcov}') \\
         | awk -v c="\${CHROM}" -v clen="\${CHROM_LEN}" '
           BEGIN { OFS="\\t" }
-          /^[[:space:]]*$/ || /^#/ || /^track / || /^browser / { next }
+          /^[[:space:]]*\$/ || /^#/ || /^track / || /^browser / { next }
           NF >= 3 {
             low = tolower(\$1)
             if (\$1 == c || low == "chromosome" || low == "nc_000962.3" || low == "al123456.3" || low == "h37rv" || low == "mt_h37rv" || low == "mtb_anc") {
