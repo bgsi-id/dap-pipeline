@@ -17,6 +17,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 MIN_VALID_DEPTH = 10.0
 MIN_PASS_DEPTH = 30.0
+K_BREADTH = "genome_breadth_10x_pct"
+K_MEAN_DEPTH = "genome_mean_depth"
+K_LOWCOV_BP = "lowcov_bp"
+K_SAMPLE_LABEL = "sample_label"
 QC_CSV_COLUMNS = (
     "sample",
     "qc_status",
@@ -27,6 +31,8 @@ QC_CSV_COLUMNS = (
     "target_median_depth",
     "pct_reads_mapped",
     "num_reads_mapped",
+    K_BREADTH,
+    K_MEAN_DEPTH,
     "qc_note",
 )
 
@@ -179,13 +185,34 @@ def _evaluate_qc(
     return status, reported, note
 
 
+def _load_coverage_stats(coverage_dir: Optional[Path]) -> Dict[str, Dict[str, Any]]:
+    stats: Dict[str, Dict[str, Any]] = {}
+    if coverage_dir is None or not coverage_dir.is_dir():
+        return stats
+    for path in sorted(coverage_dir.glob("*.coverage_stats.json")):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            continue
+        fallback = _strip_suffix(path.name, ".coverage_stats.json")
+        label = str(payload.get(K_SAMPLE_LABEL) or fallback)
+        stats[label] = {
+            K_BREADTH: _parse_float(payload.get("breadth_ge_min_depth_pct")),
+            K_MEAN_DEPTH: _parse_float(payload.get("mean_depth")),
+            K_LOWCOV_BP: _parse_int(payload.get(K_LOWCOV_BP)),
+            "genome_length": _parse_int(payload.get("genome_length")),
+        }
+    return stats
+
+
 def _extract_sample_summary(
     doc: Dict[str, Any],
     sample_id: str,
     collated_qc: Optional[Dict[str, Any]] = None,
+    coverage_qc: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     raw_drtype = doc.get("drtype")
     qc = _merge_qc(_extract_doc_qc(doc), collated_qc)
+    cov = coverage_qc or {}
     qc_status, reported_drtype, qc_note = _evaluate_qc(
         qc["target_median_depth"], qc["num_reads_mapped"], raw_drtype
     )
@@ -198,6 +225,9 @@ def _extract_sample_summary(
         "target_median_depth": qc["target_median_depth"],
         "pct_reads_mapped": qc["pct_reads_mapped"],
         "num_reads_mapped": qc["num_reads_mapped"],
+        K_BREADTH: cov.get(K_BREADTH),
+        K_MEAN_DEPTH: cov.get(K_MEAN_DEPTH),
+        K_LOWCOV_BP: cov.get(K_LOWCOV_BP),
         "qc_status": qc_status,
         "qc_note": qc_note,
     }
@@ -244,6 +274,8 @@ def write_qc_csv(report: Dict[str, Any], qc_csv_path: Path) -> None:
                     _fmt_metric(item.get("target_median_depth")),
                     _fmt_metric(item.get("pct_reads_mapped")),
                     _fmt_metric(item.get("num_reads_mapped")),
+                    _fmt_metric(item.get(K_BREADTH)),
+                    _fmt_metric(item.get(K_MEAN_DEPTH)),
                     item.get("qc_note") or "",
                 ]
             )
@@ -253,13 +285,15 @@ def build_summary(
     meta: Dict[str, Any],
     results_dir: Path,
     collated_csv: Optional[Path] = None,
+    coverage_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     records = sorted(
         meta.get("sample_records") or [],
-        key=lambda rec: str(rec.get("sample_label") or ""),
+        key=lambda rec: str(rec.get(K_SAMPLE_LABEL) or ""),
     )
     docs = _load_sample_docs(results_dir)
     collated_qc_map = _load_collated_qc(collated_csv)
+    coverage_map = _load_coverage_stats(coverage_dir)
 
     tbprofiler_version: Optional[str] = None
     db_version: Any = None
@@ -267,14 +301,19 @@ def build_summary(
     qc_counts = {"pass": 0, "warn": 0, "fail": 0, "unknown": 0}
 
     for rec in records:
-        label = str(rec["sample_label"])
+        label = str(rec[K_SAMPLE_LABEL])
         sample_id = str(rec["sample_id"])
         doc = docs.get(label)
         if doc is None:
             continue
         if tbprofiler_version is None and db_version is None:
             tbprofiler_version, db_version = _extract_version_info(doc)
-        entry = _extract_sample_summary(doc, sample_id, collated_qc_map.get(label))
+        entry = _extract_sample_summary(
+            doc,
+            sample_id,
+            collated_qc_map.get(label),
+            coverage_map.get(label),
+        )
         sample_summaries[label] = entry
         bucket = str(entry["qc_status"]).lower()
         if bucket in qc_counts:
@@ -288,6 +327,7 @@ def build_summary(
         "platform": meta["platform"],
         "call_whole_genome": bool(meta.get("call_whole_genome", False)),
         "generate_itol": bool(meta.get("generate_itol", False)),
+        "min_depth": int(meta.get("min_depth", 10)),
         "tbprofiler_version": tbprofiler_version,
         "db_version": db_version,
         "collated": bool(meta.get("collated", False)),
@@ -297,8 +337,8 @@ def build_summary(
             "min_pass_depth": MIN_PASS_DEPTH,
         },
         "qc_summary": qc_counts,
-        "samples": [str(rec["sample_label"]) for rec in records],
-        "sample_map": {str(rec["sample_label"]): str(rec["sample_id"]) for rec in records},
+        "samples": [str(rec[K_SAMPLE_LABEL]) for rec in records],
+        "sample_map": {str(rec[K_SAMPLE_LABEL]): str(rec["sample_id"]) for rec in records},
         "sample_summaries": sample_summaries,
     }
 
@@ -307,6 +347,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--meta-b64", required=True, help="Base64-encoded JSON run metadata")
     parser.add_argument("--results-dir", required=True, help="Directory with per-sample *.results.json files")
+    parser.add_argument("--coverage-dir", default=None, help="Optional directory with per-sample *.coverage_stats.json files")
     parser.add_argument("--collated-csv", default=None, help="Optional collated tbprofiler.csv with QC columns")
     parser.add_argument("--qc-csv", default=None, help="Optional destination path for results/qc_summary.csv")
     parser.add_argument("--output", required=True, help="Destination path for run.json")
@@ -314,7 +355,13 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     meta = json.loads(base64.b64decode(args.meta_b64).decode("utf-8"))
     collated_path = Path(args.collated_csv) if args.collated_csv else None
-    summary = build_summary(meta, Path(args.results_dir), collated_csv=collated_path)
+    coverage_path = Path(args.coverage_dir) if args.coverage_dir else None
+    summary = build_summary(
+        meta,
+        Path(args.results_dir),
+        collated_csv=collated_path,
+        coverage_dir=coverage_path,
+    )
 
     output_path = Path(args.output)
     output_path.parent.mkdir(parents=True, exist_ok=True)

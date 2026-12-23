@@ -135,7 +135,22 @@ jobs:
             --batch_id STUB_TBP --reads_r1_uri "${tmp}/tbp-file/in/sample...a_r1.fastq.gz" \
             --dap_output_uri "${tmp}/tbp-file/out/"
           test -s "${tmp}/tbp-file/out/results/sample_a/results/sample_a.results.json" || failed=1
+          test -s "${tmp}/tbp-file/out/results/sample_a/coverage/sample_a.lowcov.bed.gz" || failed=1
+          test -s "${tmp}/tbp-file/out/results/sample_a/coverage/sample_a.coverage_stats.json" || failed=1
           test -s "${tmp}/tbp-file/out/results/qc_summary.csv" || failed=1
+
+          # tbprofiler-profile: batch FASTQ folder mode (paired Illumina + orphan test avoidance)
+          mkdir -p "${tmp}/tbp-folder/in"
+          printf '@r1\nACGT\n+\nIIII\n' | gzip -c > "${tmp}/tbp-folder/in/ISO_A_R1.fastq.gz"
+          printf '@r2\nTGCA\n+\nIIII\n' | gzip -c > "${tmp}/tbp-folder/in/ISO_A_R2.fastq.gz"
+          printf '@r3\nGGCC\n+\nIIII\n' | gzip -c > "${tmp}/tbp-folder/in/ISO_B.fastq.gz"
+          run_stub "tbprofiler-profile (folder)" "${tmp}/tbp-folder" "${tmp}/tbp-folder/out/results/run.json" \
+            "${repo_root}/pipelines/tbprofiler_profile" \
+            --batch_id STUB_FOLDER --fastq_dir_uri "${tmp}/tbp-folder/in" \
+            --dap_output_uri "${tmp}/tbp-folder/out/"
+          if [ -s "${tmp}/tbp-folder/out/results/run.json" ]; then
+            python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); assert d["input_mode"] == "fastq_folder" and sorted(d["samples"]) == ["ISO_A", "ISO_B"], d' "${tmp}/tbp-folder/out/results/run.json" || failed=1
+          fi
 
           # tbprofiler-profile: manifest mode with colliding preferred_label
           mkdir -p "${tmp}/tbp-pack/in"
@@ -174,6 +189,11 @@ jobs:
             --analysis_id STUB_TB --vcf_dir_uri "${tmp}/tbp-tree/vcfs" \
             --include_h37rv_outgroup true --dap_output_uri "${tmp}/tbp-tree/out/"
           test -s "${tmp}/tbp-tree/out/results/STUB_TB.treefile" || failed=1
+          test -s "${tmp}/tbp-tree/out/results/qc_summary.csv" || failed=1
+          test -s "${tmp}/tbp-tree/out/results/STUB_TB.snp_distances.tsv" || failed=1
+          test -s "${tmp}/tbp-tree/out/results/STUB_TB.cluster_summary.csv" || failed=1
+          test -s "${tmp}/tbp-tree/out/results/STUB_TB.clusters_per_sample.csv" || failed=1
+          test -s "${tmp}/tbp-tree/out/results/STUB_TB.tree.html" || failed=1
 
           exit "${failed}"
 

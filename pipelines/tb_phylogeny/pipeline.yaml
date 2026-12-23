@@ -1,22 +1,23 @@
 schema_version: "1.0"
 id: tb-phylogeny
 name: TB phylogenetic tree (VCF folder / IQ-TREE)
-version: 0.1.0
+version: 0.2.0
 description: >-
   Build a maximum-likelihood Mycobacterium tuberculosis phylogenetic tree from
   a project folder of TB-Profiler whole-genome VCFs (or a governed pack of VCFs).
-  Generates per-sample consensus sequences in parallel against H37Rv (from
-  TB-Profiler v7.0.1) with a single shared PE/PPE and drug-resistance loci BED
-  mask applied identically to Illumina and ONT isolates, extracts SNP sites
-  with -fconst invariant counts, infers the tree with IQ-TREE on on-demand
-  compute (capped at 32 GB RAM), bundles iTOL annotations, and renders adaptive
-  SVG, PDF, and PNG tree plots.
+  Applies 4-layer masking to N (shared PE/PPE + DR mask, per-sample <10x
+  low-coverage BED/BAM mask, and ambiguous/het/low-QUAL/indel VCF sites), runs
+  fail-soft per-sample QC, extracts SNP sites with -fconst invariant counts,
+  infers the tree with IQ-TREE on on-demand compute (capped at 32 GB RAM),
+  computes pairwise SNP distances and <=5/<=12 SNP transmission clusters, bundles
+  iTOL annotations, and renders lineage/DR-annotated plots plus an interactive
+  HTML tree viewer for My Data.
 engine: nextflow
 engine_version: 26.04.6
 workflow_type: NFL
 workflow_type_version: DSL2
 entrypoint: main.nf
-tags: [nextflow, tuberculosis, tbprofiler, iqtree, phylogeny, vcf, tree, newick]
+tags: [nextflow, tuberculosis, tbprofiler, iqtree, phylogeny, vcf, tree, newick, snp-dists]
 estimate: "10-30 min for <100 isolates; 1-6 h on-demand for 1,000+ isolates"
 token_estimate: 10
 execution:
@@ -42,8 +43,8 @@ data_input:
       description: >-
         Select a project subfolder containing at least 4 per-sample whole-genome
         VCF files (.vcf.gz or .vcf, such as TB-Profiler --call_whole_genome
-        results). Any companion *.results.json or *.itol.txt files found in the
-        folder are also used to bundle iTOL annotations.
+        results). Companion *.lowcov.bed.gz (or *.bam), *.results.json, and
+        *.itol.txt files found in the folder are picked up automatically.
       parameter: vcf_dir_uri
       required: true
       extensions: [.vcf.gz, .vcf]
@@ -63,6 +64,16 @@ parameters:
     type: string
     format: identifier
     required: true
+  - name: analysis_mode
+    label: Analysis mode
+    description: >-
+      Select 'standard' (recommended for outbreak investigation and
+      publication: GTR+G with 1,000 ultrafast bootstraps) or 'fast' (rapid
+      IQ-TREE --fast screening recommended for cohorts >200 isolates).
+    type: select
+    options: [standard, fast]
+    default: standard
+    required: false
   - name: mask_dr_loci
     label: Mask drug-resistance loci (recommended)
     description: >-
@@ -72,15 +83,40 @@ parameters:
     type: boolean
     default: true
     required: false
+    advanced: true
+  - name: min_depth
+    label: Minimum site read depth (FMT/DP)
+    description: >-
+      Minimum per-site depth (default 10x). Sites with FMT/DP below this
+      threshold or listed in *.lowcov.bed.gz are masked to N instead of H37Rv.
+    type: integer
+    default: 10
+    minimum: 1
+    maximum: 100
+    required: false
+    advanced: true
+  - name: max_missing_pct
+    label: Maximum callable missingness (%)
+    description: >-
+      Isolates exceeding this percentage of N bases across non-PE/PPE callable
+      H37Rv sites (or < 100 - max_missing_pct breadth) are quarantined to
+      qc_summary.csv without failing the rest of the cohort.
+    type: number
+    default: 10
+    minimum: 0
+    maximum: 100
+    required: false
+    advanced: true
   - name: min_qual
     label: Minimum SNP QUAL score
     description: >-
       Minimum VCF QUAL threshold for homozygous/haploid ALT SNPs (records with
-      QUAL '.' are kept). Indels and heterozygous calls are always excluded.
+      QUAL '.' are kept). Failing SNPs, indels, and het calls are masked as N.
     type: number
     default: 30
     minimum: 0
     required: false
+    advanced: true
   - name: model
     label: Substitution model
     description: >-
@@ -91,24 +127,27 @@ parameters:
     options: [GTR+G, GTR+F+G4, HKY+G, JC+G, MFP]
     default: GTR+G
     required: false
+    advanced: true
   - name: bootstrap_replicates
     label: Ultrafast bootstrap replicates (-B)
     description: >-
       Number of ultrafast bootstrap replicates (0 to disable, or 1000-10000).
-      Automatically skipped when fast_mode is enabled.
+      Automatically skipped when analysis_mode is 'fast' or fast_mode is enabled.
     type: integer
     default: 1000
     minimum: 0
     maximum: 10000
     required: false
+    advanced: true
   - name: fast_mode
     label: Fast tree search (--fast)
     description: >-
-      Enable IQ-TREE --fast mode for rapid screening of large cohorts
-      (skips ultrafast bootstrap replicates).
+      Legacy boolean toggle enabling IQ-TREE --fast mode (also turned on
+      automatically when analysis_mode is set to 'fast').
     type: boolean
     default: false
     required: false
+    advanced: true
   - name: include_h37rv_outgroup
     label: Include masked H37Rv reference as outgroup
     description: >-
@@ -117,6 +156,7 @@ parameters:
     type: boolean
     default: false
     required: false
+    advanced: true
   - name: outgroup
     label: Outgroup taxon ID (optional)
     description: >-
@@ -125,14 +165,20 @@ parameters:
     type: string
     format: identifier
     required: false
+    advanced: true
 outputs:
+  - {name: qc_summary, path: results/qc_summary.csv, media_type: text/csv}
   - {name: treefile, path: "results/*.treefile", media_type: text/plain}
   - {name: newick, path: "results/*.nwk", media_type: text/plain}
   - {name: iqtree_report, path: "results/*.iqtree", media_type: text/plain}
+  - {name: tree_html, path: "results/*.tree.html", media_type: text/html}
   - {name: tree_svg, path: "results/*.tree.svg", media_type: image/svg+xml}
   - {name: tree_pdf, path: "results/*.tree.pdf", media_type: application/pdf}
   - {name: tree_png, path: "results/*.tree.png", media_type: image/png}
   - {name: snp_alignment, path: "results/*.snps.fasta", media_type: text/plain}
+  - {name: snp_distances, path: "results/*.snp_distances.tsv", media_type: text/tab-separated-values}
+  - {name: clusters_per_sample, path: "results/*.clusters_per_sample.csv", media_type: text/csv}
+  - {name: cluster_summary, path: "results/*.cluster_summary.csv", media_type: text/csv}
   - {name: shared_mask, path: results/reference/shared_mask.bed, media_type: text/plain}
   - {name: itol_annotations, path: "results/itol/*.itol.txt", media_type: text/plain}
   - {name: run, path: results/run.json, media_type: application/json}

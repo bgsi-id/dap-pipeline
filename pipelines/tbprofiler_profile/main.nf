@@ -5,8 +5,13 @@ nextflow.enable.dsl = 2
  *
  * governed WGS FASTQ (Illumina paired/single-end, or ONT Nanopore / PacBio single-end)
  *   -> tb-profiler profile (selectable latest v7.0.1 WHO v3 or legacy v3.0.8)
- *   -> BAM (+ BAI) + VCF + resistance/lineage JSON, CSV, and TXT summaries
+ *   -> BAM (+ BAI) + VCF + coverage/<sample>.lowcov.bed.gz + resistance/lineage reports
  *   -> batch collate (latest) + deterministic results/run.json
+ *
+ * Supports three mutually exclusive input modes:
+ *   1. dap_input_manifest (governed dataset/cohort pack)
+ *   2. fastq_dir_uri (project FASTQ folder, auto-pairing Illumina R1/R2)
+ *   3. reads_r1_uri (+ optional reads_r2_uri) (single uploaded project isolate)
  *
  * All object-store inputs and published outputs are handled by Nextflow.
  * Processes do not invoke an object-store CLI.
@@ -14,14 +19,16 @@ nextflow.enable.dsl = 2
 
 params.dap_input_manifest = null
 params.dap_output_uri = null
+params.fastq_dir_uri = null
 params.reads_r1_uri = null
 params.reads_r2_uri = null
 params.sample_name = null
 params.batch_id = null
 params.tbprofiler_version = 'latest'
 params.platform = 'illumina'
-params.call_whole_genome = false
+params.call_whole_genome = true
 params.generate_itol = true
+params.min_depth = 10
 
 
 def resolve_bool(def value, boolean defaultValue, String label) {
@@ -42,6 +49,22 @@ def resolve_bool(def value, boolean defaultValue, String label) {
         return false
     }
     error "${label} must be true or false (got '${value}')"
+}
+
+
+def resolve_min_depth(def value) {
+    if (value == null || !value.toString().trim()) {
+        return 10
+    }
+    def raw = value.toString().trim()
+    if (!raw.isInteger()) {
+        error "min_depth must be an integer between 1 and 1000 (got '${value}')"
+    }
+    def parsed = raw.toInteger()
+    if (parsed < 1 || parsed > 1000) {
+        error "min_depth must be an integer between 1 and 1000 (got '${parsed}')"
+    }
+    return parsed
 }
 
 
@@ -225,32 +248,180 @@ def normalize_input_uri(def value, String label) {
 }
 
 
+def strip_fastq_extension(String name) {
+    return name.replaceFirst(/(?i)(\.fastq|\.fq)(\.gz)?$/, '')
+}
+
+
 def derive_sample_name_from_uri(String uri) {
     def tokens = uri.tokenize('/')
     if (!tokens) {
         return null
     }
     def baseName = tokens.last()
-    def stripped = baseName
-        .replaceFirst(/(?i)(\.fastq|\.fq)(\.gz)?$/, '')
+    def stripped = strip_fastq_extension(baseName)
         .replaceFirst(/(?i)(?:_R?1(?:_001)?)$/, '')
     return sanitize_sample_label(stripped)
 }
 
 
-def resolve_input_records(String batchId) {
+def glob_existing_files(String pattern) {
+    def matched = file(pattern)
+    def items = (matched instanceof Collection) ? matched : (matched ? [matched] : [])
+    return items
+        .findAll { it != null && !it.name.contains('*') && it.exists() && !it.isDirectory() }
+        .sort { it.toUriString() }
+}
+
+
+def classify_illumina_mate(String stem) {
+    def explicitMatch = (stem =~ /^(.*?)(?i:_R([12])(?:_001)?)$/)
+    if (explicitMatch.matches()) {
+        def base = explicitMatch.group(1)
+        if (base) {
+            return [kind: 'r' + explicitMatch.group(2), base_stem: base, full_stem: stem]
+        }
+    }
+    def numMatch = (stem =~ /^(.+)_([12])$/)
+    if (numMatch.matches()) {
+        return [kind: 'num' + numMatch.group(2), base_stem: numMatch.group(1), full_stem: stem]
+    }
+    return [kind: 'se', base_stem: stem, full_stem: stem]
+}
+
+
+def discover_fastq_folder(String dirUri, String platform) {
+    def cleanDir = dirUri.replaceAll(/\/+$/, '')
+    if (!cleanDir) {
+        error 'fastq_dir_uri must not be empty'
+    }
+    def seenUris = [] as Set
+    def fastqFiles = []
+    ['fastq.gz', 'fq.gz', 'fastq', 'fq'].each { ext ->
+        glob_existing_files("${cleanDir}/**.${ext}").each { pathObj ->
+            if (seenUris.add(pathObj.toUriString())) {
+                fastqFiles.add(pathObj)
+            }
+        }
+    }
+    fastqFiles = fastqFiles.sort { it.toUriString() }
+    if (fastqFiles.isEmpty()) {
+        error "No FASTQ files (.fastq.gz, .fq.gz, .fastq, .fq) found under fastq_dir_uri '${cleanDir}'"
+    }
+
+    if (platform in ['nanopore', 'pacbio']) {
+        return fastqFiles.collect { pathObj ->
+            def uriStr = pathObj.toUriString()
+            def stem = strip_fastq_extension(pathObj.name)
+            [
+                sample_id: uriStr,
+                preferred_label: sanitize_sample_label(stem) ?: derive_sample_name_from_uri(uriStr),
+                reads_r1_uri: uriStr,
+                reads_r1_sha256: null,
+                reads_r2_uri: null,
+                reads_r2_sha256: null,
+            ]
+        }
+    }
+
+    def grouped = [:].withDefault { [r1: [], r2: [], num1: [], num2: [], se: [], base_stem: ''] }
+    fastqFiles.each { pathObj ->
+        def uriStr = pathObj.toUriString()
+        def parentUri = pathObj.parent ? pathObj.parent.toUriString() : cleanDir
+        def stem = strip_fastq_extension(pathObj.name)
+        def info = classify_illumina_mate(stem)
+        def groupKey = "${parentUri}::${info.base_stem}"
+        def bucket = grouped[groupKey]
+        bucket.base_stem = info.base_stem
+        bucket[info.kind].add([uri: uriStr, full_stem: info.full_stem])
+    }
+
+    def rawRecords = []
+    grouped.keySet().sort().each { groupKey ->
+        def bucket = grouped[groupKey]
+        def stem = bucket.base_stem
+        if (bucket.r1 || bucket.r2) {
+            if (bucket.r1.size() > 1) {
+                error "Duplicate forward (R1) FASTQ found for sample '${stem}'"
+            }
+            if (bucket.r2.size() > 1) {
+                error "Duplicate reverse (R2) FASTQ found for sample '${stem}'"
+            }
+            if (bucket.r1.isEmpty() && !bucket.r2.isEmpty()) {
+                error "Orphan reverse (R2) FASTQ found without matching R1: ${bucket.r2[0].uri}"
+            }
+            rawRecords.add([
+                sample_id: bucket.r1[0].uri,
+                preferred_label: stem,
+                reads_r1_uri: bucket.r1[0].uri,
+                reads_r1_sha256: null,
+                reads_r2_uri: bucket.r2 ? bucket.r2[0].uri : null,
+                reads_r2_sha256: null,
+            ])
+        }
+        if (bucket.num1 || bucket.num2) {
+            if (bucket.num1.size() > 1) {
+                error "Duplicate forward (_1) FASTQ found for sample '${stem}'"
+            }
+            if (bucket.num2.size() > 1) {
+                error "Duplicate reverse (_2) FASTQ found for sample '${stem}'"
+            }
+            if (bucket.num1.isEmpty() && !bucket.num2.isEmpty()) {
+                error "Orphan reverse (_2) FASTQ found without matching _1: ${bucket.num2[0].uri}"
+            }
+            if (!bucket.num2.isEmpty()) {
+                rawRecords.add([
+                    sample_id: bucket.num1[0].uri,
+                    preferred_label: stem,
+                    reads_r1_uri: bucket.num1[0].uri,
+                    reads_r1_sha256: null,
+                    reads_r2_uri: bucket.num2[0].uri,
+                    reads_r2_sha256: null,
+                ])
+            } else {
+                rawRecords.add([
+                    sample_id: bucket.num1[0].uri,
+                    preferred_label: bucket.num1[0].full_stem,
+                    reads_r1_uri: bucket.num1[0].uri,
+                    reads_r1_sha256: null,
+                    reads_r2_uri: null,
+                    reads_r2_sha256: null,
+                ])
+            }
+        }
+        bucket.se.each { entry ->
+            rawRecords.add([
+                sample_id: entry.uri,
+                preferred_label: entry.full_stem,
+                reads_r1_uri: entry.uri,
+                reads_r1_sha256: null,
+                reads_r2_uri: null,
+                reads_r2_sha256: null,
+            ])
+        }
+    }
+    return rawRecords
+}
+
+
+def resolve_input_records(String batchId, String platform) {
     def manifestPath = params.dap_input_manifest?.toString()?.trim()
+    def fastqDirUri = normalize_input_uri(params.fastq_dir_uri, 'fastq_dir_uri')
     def r1Uri = normalize_input_uri(params.reads_r1_uri, 'reads_r1_uri')
     def r2Uri = normalize_input_uri(params.reads_r2_uri, 'reads_r2_uri')
 
-    if (manifestPath && (r1Uri || r2Uri)) {
-        error 'Supply either dap_input_manifest or reads_r1_uri, not both'
+    def activeModes = [manifestPath ? 'manifest' : null, fastqDirUri ? 'folder' : null, r1Uri ? 'file' : null].findAll { it != null }
+    if (activeModes.size() > 1) {
+        error 'Supply only one of dap_input_manifest, fastq_dir_uri, or reads_r1_uri'
     }
-    if (!manifestPath && !r1Uri) {
+    if (activeModes.isEmpty()) {
         if (r2Uri) {
             error 'reads_r2_uri requires reads_r1_uri'
         }
-        error 'Either dap_input_manifest or reads_r1_uri is required'
+        error 'One of dap_input_manifest, fastq_dir_uri, or reads_r1_uri is required'
+    }
+    if ((manifestPath || fastqDirUri) && r2Uri) {
+        error 'reads_r2_uri can only be paired with reads_r1_uri'
     }
 
     if (manifestPath) {
@@ -263,6 +434,10 @@ def resolve_input_records(String batchId) {
             error 'No input samples were resolved'
         }
         return [input_mode: 'pack_manifest', raw_records: rawRecords]
+    }
+
+    if (fastqDirUri) {
+        return [input_mode: 'fastq_folder', raw_records: discover_fastq_folder(fastqDirUri, platform)]
     }
 
     def explicitSample = params.sample_name?.toString()?.trim()
@@ -285,7 +460,7 @@ def resolve_input_records(String batchId) {
 }
 
 
-def encode_summary_meta(String batch_id, String version_profile, String platform, String input_mode, List sample_records, List collated_files, boolean call_whole_genome, boolean generate_itol) {
+def encode_summary_meta(String batch_id, String version_profile, String platform, String input_mode, List sample_records, List collated_files, boolean call_whole_genome, boolean generate_itol, int min_depth) {
     def payload = [
         batch_id: batch_id,
         version_profile: version_profile,
@@ -293,6 +468,7 @@ def encode_summary_meta(String batch_id, String version_profile, String platform
         input_mode: input_mode,
         call_whole_genome: call_whole_genome,
         generate_itol: version_profile == 'latest' && generate_itol,
+        min_depth: min_depth,
         collated: version_profile == 'latest',
         collated_files: collated_files,
         sample_records: sample_records,
@@ -310,12 +486,14 @@ process TBPROFILER_PROFILE {
     publishDir path: { "${output_uri}/results/${sample_label}" }, mode: 'copy', overwrite: true, failOnError: true
 
     input:
-    tuple val(sample_id), val(sample_label), path(reads_r1, stageAs: 'input_r1/*'), val(reads_r1_sha256), path(reads_r2, stageAs: 'input_r2/*'), val(reads_r2_sha256), val(single_end), val(version_profile), val(platform), val(call_whole_genome)
+    tuple val(sample_id), val(sample_label), path(reads_r1, stageAs: 'input_r1/*'), val(reads_r1_sha256), path(reads_r2, stageAs: 'input_r2/*'), val(reads_r2_sha256), val(single_end), val(version_profile), val(platform), val(call_whole_genome), val(min_depth)
     val output_uri
 
     output:
     tuple val(sample_id), val(sample_label), path('bam/*.bam'), emit: bam
     tuple val(sample_id), val(sample_label), path('bam/*.bam.bai'), emit: bam_index
+    tuple val(sample_id), val(sample_label), path('coverage/*.lowcov.bed.gz'), emit: lowcov_bed
+    tuple val(sample_id), val(sample_label), path('coverage/*.coverage_stats.json'), emit: coverage_stats
     tuple val(sample_id), val(sample_label), path('vcf/*.vcf.gz'), emit: vcf
     tuple val(sample_id), val(sample_label), path('results/*.json'), emit: json
     tuple val(sample_id), val(sample_label), path('results/*.csv'), emit: csv
@@ -377,12 +555,59 @@ process TBPROFILER_PROFILE {
     ${verify_r1}
     ${verify_r2}
     ${run_cmd}
+    mkdir -p coverage
+    BAM_COUNT=0
+    : > cov_totals.txt
     for bam_file in bam/*.bam; do
       [ -e "\${bam_file}" ] || continue
       if [ ! -f "\${bam_file}.bai" ]; then
         samtools index "\${bam_file}"
       fi
+      if [ "\${BAM_COUNT}" -eq 0 ] && [ -s "\${bam_file}" ]; then
+        BAM_COUNT=1
+        samtools depth -aa "\${bam_file}" \\
+          | awk -v min_dp='${min_depth}' -v stats_out='cov_totals.txt' '
+            BEGIN { in_run=0; run_chr=""; run_s=0; run_e=0; total=0; cov=0; dsum=0 }
+            {
+              chr=\$1; pos=\$2+0; dp=\$3+0;
+              total++; dsum += dp;
+              if (dp >= min_dp) {
+                cov++;
+                if (in_run) { printf "%s\\t%d\\t%d\\n", run_chr, run_s, run_e; in_run=0 }
+              } else {
+                if (in_run && chr == run_chr && pos == run_e + 1) {
+                  run_e = pos
+                } else {
+                  if (in_run) { printf "%s\\t%d\\t%d\\n", run_chr, run_s, run_e }
+                  in_run=1; run_chr=chr; run_s=pos-1; run_e=pos
+                }
+              }
+            }
+            END {
+              if (in_run) { printf "%s\\t%d\\t%d\\n", run_chr, run_s, run_e }
+              printf "%d %d %.0f\\n", total, cov, dsum > stats_out
+            }' \\
+          | gzip -n -c > 'coverage/${sample_label}.lowcov.bed.gz'
+      fi
     done
+    if [ "\${BAM_COUNT}" -eq 0 ]; then
+      : | gzip -n -c > 'coverage/${sample_label}.lowcov.bed.gz'
+    fi
+    python3 -c "import json, pathlib
+raw = pathlib.Path('cov_totals.txt').read_text().strip().split()
+total = int(raw[0]) if len(raw) == 3 else 0
+cov = int(raw[1]) if len(raw) == 3 else 0
+dsum = float(raw[2]) if len(raw) == 3 else 0.0
+payload = {
+    'sample_label': '${sample_label}',
+    'min_depth': int('${min_depth}'),
+    'genome_length': total if total > 0 else None,
+    'covered_ge_min_depth_bp': cov if total > 0 else None,
+    'lowcov_bp': (total - cov) if total > 0 else None,
+    'breadth_ge_min_depth_pct': round(100.0 * cov / total, 4) if total > 0 else None,
+    'mean_depth': round(dsum / total, 2) if total > 0 else None,
+}
+print(json.dumps(payload, indent=2))" > 'coverage/${sample_label}.coverage_stats.json'
     """
 
     stub:
@@ -392,8 +617,10 @@ process TBPROFILER_PROFILE {
     def stub_vcf = version_profile == 'latest' ? "vcf/${sample_label}.vcf.gz" : "vcf/${sample_label}.targets.csq.vcf.gz"
     """
     set -euo pipefail
-    mkdir -p bam vcf results
+    mkdir -p bam vcf results coverage
     touch 'bam/${sample_label}.bam' 'bam/${sample_label}.bam.bai' '${stub_vcf}'
+    : | gzip -n -c > 'coverage/${sample_label}.lowcov.bed.gz'
+    printf '{"sample_label":"%s","min_depth":%s,"genome_length":4411532,"covered_ge_min_depth_bp":4411532,"lowcov_bp":0,"breadth_ge_min_depth_pct":100.0,"mean_depth":45.0}\\n' '${sample_label}' '${min_depth}' > 'coverage/${sample_label}.coverage_stats.json'
     printf '%s\\n' '${stub_json}' > 'results/${sample_label}.results.json'
     printf 'sample,lineage\\n%s,lineage2\\n' '${sample_label}' > 'results/${sample_label}.results.csv'
     printf 'Sample: %s\\n' '${sample_label}' > 'results/${sample_label}.results.txt'
@@ -416,8 +643,10 @@ process COLLECT_RUN_SUMMARY {
     val input_mode
     val call_whole_genome
     val generate_itol
+    val min_depth
     val sample_records
     path result_jsons, stageAs: 'input_results/*'
+    path coverage_jsons, stageAs: 'input_coverage/*'
     path summary_script
 
     output:
@@ -433,7 +662,7 @@ process COLLECT_RUN_SUMMARY {
     def expected_collated = version_profile == 'latest'
         ? ['results/tbprofiler.csv', 'results/tbprofiler.txt', 'results/tbprofiler.variants.csv', 'results/tbprofiler.variants.txt']
         : []
-    def encoded_meta = encode_summary_meta(batch_id, version_profile, platform, input_mode, sample_records, expected_collated, call_whole_genome, generate_itol)
+    def encoded_meta = encode_summary_meta(batch_id, version_profile, platform, input_mode, sample_records, expected_collated, call_whole_genome, generate_itol, min_depth)
     def itol_flag = generate_itol ? '--itol' : ''
     def itol_move = generate_itol
         ? """
@@ -468,11 +697,12 @@ process COLLECT_RUN_SUMMARY {
     set -euo pipefail
     mkdir -p results
     ${collate_cmd}
-    python3 '${summary_script}' \
-      --meta-b64 '${encoded_meta}' \
-      --results-dir input_results \
-      ${collated_arg} \
-      --qc-csv results/qc_summary.csv \
+    python3 '${summary_script}' \\
+      --meta-b64 '${encoded_meta}' \\
+      --results-dir input_results \\
+      --coverage-dir input_coverage \\
+      ${collated_arg} \\
+      --qc-csv results/qc_summary.csv \\
       --output results/run.json
     """
 
@@ -480,7 +710,7 @@ process COLLECT_RUN_SUMMARY {
     def expected_collated = version_profile == 'latest'
         ? ['results/tbprofiler.csv', 'results/tbprofiler.txt', 'results/tbprofiler.variants.csv', 'results/tbprofiler.variants.txt']
         : []
-    def encoded_meta = encode_summary_meta(batch_id, version_profile, platform, input_mode, sample_records, expected_collated, call_whole_genome, generate_itol)
+    def encoded_meta = encode_summary_meta(batch_id, version_profile, platform, input_mode, sample_records, expected_collated, call_whole_genome, generate_itol, min_depth)
     def stub_itol = generate_itol ? "mkdir -p results/itol\n    printf 'DATASET_COLORSTRIP\\n' > results/itol/tbprofiler.lineage.itol.txt" : ''
     def stub_collate = version_profile == 'latest'
         ? """
@@ -496,11 +726,12 @@ process COLLECT_RUN_SUMMARY {
     set -euo pipefail
     mkdir -p results
     ${stub_collate}
-    python3 '${summary_script}' \
-      --meta-b64 '${encoded_meta}' \
-      --results-dir input_results \
-      ${collated_arg} \
-      --qc-csv results/qc_summary.csv \
+    python3 '${summary_script}' \\
+      --meta-b64 '${encoded_meta}' \\
+      --results-dir input_results \\
+      --coverage-dir input_coverage \\
+      ${collated_arg} \\
+      --qc-csv results/qc_summary.csv \\
       --output results/run.json
     """
 }
@@ -511,14 +742,16 @@ workflow {
     def batchId = safe_component(params.batch_id, 'batch_id')
     def versionProfile = resolve_version_profile(params.tbprofiler_version)
     def platform = resolve_platform(params.platform, versionProfile)
-    def callWholeGenome = resolve_bool(params.call_whole_genome, false, 'call_whole_genome')
+    def callWholeGenome = resolve_bool(params.call_whole_genome, true, 'call_whole_genome')
     def generateItol = resolve_bool(params.generate_itol, true, 'generate_itol')
+    def minDepth = resolve_min_depth(params.min_depth)
     if (callWholeGenome && versionProfile == 'legacy') {
-        error "call_whole_genome requires tbprofiler_version 'latest' (legacy v3.0.8 is not supported)"
+        log.warn "call_whole_genome is only supported for tbprofiler_version 'latest'; running legacy v3.0.8 with call_whole_genome=false"
+        callWholeGenome = false
     }
     selected_tbprofiler_image(versionProfile)
 
-    def resolvedInput = resolve_input_records(batchId)
+    def resolvedInput = resolve_input_records(batchId, platform)
     def inputMode = resolvedInput.input_mode
     def rawRecords = resolvedInput.raw_records
 
@@ -552,6 +785,7 @@ workflow {
             versionProfile,
             platform,
             callWholeGenome,
+            minDepth,
         )
     }
 
@@ -562,7 +796,10 @@ workflow {
     result_json_files = profiled.json
         .map { _sample_id, _sample_label, json_file -> json_file }
         .collect()
+    coverage_json_files = profiled.coverage_stats
+        .map { _sample_id, _sample_label, cov_file -> cov_file }
+        .collect()
     summary_script = file("${projectDir}/bin/build_run_summary.py", checkIfExists: true)
 
-    COLLECT_RUN_SUMMARY(outputUri, batchId, versionProfile, platform, inputMode, callWholeGenome, generateItol, summary_records, result_json_files, summary_script)
+    COLLECT_RUN_SUMMARY(outputUri, batchId, versionProfile, platform, inputMode, callWholeGenome, generateItol, minDepth, summary_records, result_json_files, coverage_json_files, summary_script)
 }

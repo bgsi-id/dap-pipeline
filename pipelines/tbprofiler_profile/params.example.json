@@ -2,7 +2,8 @@
   "batch_id": "tb-batch-01",
   "tbprofiler_version": "latest",
   "platform": "illumina",
-  "call_whole_genome": false,
+  "call_whole_genome": true,
   "generate_itol": true,
+  "min_depth": 10,
   "dap_output_uri": "s3://example-workdir/tbprofiler/runs/tb-batch-01"
 }
