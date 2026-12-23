@@ -132,6 +132,9 @@ def test_load_variants_anti_join_idempotency(monkeypatch, tmp_path):
     manifest_file = sample_dir / "manifest.json"
     manifest_file.write_text(json.dumps({
         "sample_id": "sample-test",
+        "annotation_pack": "grch38-v3",
+        "completion_table": "variant_annotation_complete",
+        "call_filter": "known_common",
         "assembly": "GRCh38",
         "datasets": {"variant_dim": {}, "alt_call": {}}
     }))
@@ -171,6 +174,9 @@ def test_load_variants_anti_join_idempotency(monkeypatch, tmp_path):
     out_file = tmp_path / "output.json"
     args = type("Args", (), {
         "sample_id": "sample-test",
+        "annotation_pack": "grch38-v3",
+        "completion_table": "variant_annotation_complete",
+        "call_filter": "known_common",
         "local_root": str(local_root),
         "published_root": "s3://bucket/variants",
         "source_sha256": "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
@@ -236,6 +242,9 @@ def test_load_variants_failure_before_ledger_retry_does_not_duplicate(monkeypatc
     monkeypatch.setattr(control, "sql", fake_sql)
     args = type("Args", (), {
         "sample_id": "sample-test",
+        "annotation_pack": "grch38-v3",
+        "completion_table": "variant_annotation_complete",
+        "call_filter": "known_common",
         "local_root": str(local_root),
         "published_root": "s3://bucket/variants",
         "source_sha256": "a" * 64,
@@ -318,6 +327,9 @@ def test_load_variants_fails_fast_when_call_count_zero(monkeypatch, tmp_path):
     sample_dir.mkdir(parents=True)
     (sample_dir / "manifest.json").write_text(json.dumps({
         "sample_id": "sample-test",
+        "annotation_pack": "grch38-v3",
+        "completion_table": "variant_annotation_complete",
+        "call_filter": "known_common",
         "alt_calls": 42
     }))
     monkeypatch.setattr(variant_ingest.ingest, "load_clickhouse", lambda *args: None)
@@ -337,6 +349,9 @@ def test_load_variants_fails_fast_when_call_count_zero(monkeypatch, tmp_path):
     monkeypatch.setattr(control, "sql", fake_sql)
     args = type("Args", (), {
         "sample_id": "sample-test",
+        "annotation_pack": "grch38-v3",
+        "completion_table": "variant_annotation_complete",
+        "call_filter": "known_common",
         "local_root": str(local_root),
         "published_root": "s3://bucket/variants",
         "source_sha256": "b" * 64,
@@ -365,6 +380,9 @@ def test_load_variants_retries_and_succeeds_when_parquet_appears(monkeypatch, tm
     sample_dir.mkdir(parents=True)
     (sample_dir / "manifest.json").write_text(json.dumps({
         "sample_id": "sample-test",
+        "annotation_pack": "grch38-v3",
+        "completion_table": "variant_annotation_complete",
+        "call_filter": "known_common",
         "alt_calls": 15
     }))
     monkeypatch.setattr(variant_ingest.ingest, "load_clickhouse", lambda *args: None)
@@ -388,6 +406,9 @@ def test_load_variants_retries_and_succeeds_when_parquet_appears(monkeypatch, tm
     monkeypatch.setattr(control, "sql", fake_sql)
     args = type("Args", (), {
         "sample_id": "sample-test",
+        "annotation_pack": "grch38-v3",
+        "completion_table": "variant_annotation_complete",
+        "call_filter": "known_common",
         "local_root": str(local_root),
         "published_root": "s3://bucket/variants",
         "source_sha256": "c" * 64,
@@ -404,7 +425,7 @@ def test_load_variants_retries_and_succeeds_when_parquet_appears(monkeypatch, tm
     assert any("INSERT INTO default.variant_ingestion_ledger" in s for s in statements)
 
 
-def test_load_variants_recovers_if_ledger_exists_but_calls_empty(monkeypatch, tmp_path):
+def _load_ledgered_sample_without_calls(monkeypatch, tmp_path, call_filter):
     import json
     dap_variant_dir = str(Path(__file__).resolve().parents[3] / "dap-variant")
     if dap_variant_dir not in sys.path:
@@ -416,6 +437,9 @@ def test_load_variants_recovers_if_ledger_exists_but_calls_empty(monkeypatch, tm
     sample_dir.mkdir(parents=True)
     (sample_dir / "manifest.json").write_text(json.dumps({
         "sample_id": "sample-test",
+        "annotation_pack": "grch38-v3",
+        "completion_table": "variant_annotation_complete",
+        "call_filter": "known_common",
         "alt_calls": 20
     }))
     monkeypatch.setattr(variant_ingest.ingest, "load_clickhouse", lambda *args: None)
@@ -434,6 +458,9 @@ def test_load_variants_recovers_if_ledger_exists_but_calls_empty(monkeypatch, tm
     monkeypatch.setattr(control, "sql", fake_sql)
     args = type("Args", (), {
         "sample_id": "sample-test",
+        "annotation_pack": "grch38-v3",
+        "completion_table": "variant_annotation_complete",
+        "call_filter": call_filter,
         "local_root": str(local_root),
         "published_root": "s3://bucket/variants",
         "source_sha256": "d" * 64,
@@ -445,7 +472,19 @@ def test_load_variants_recovers_if_ledger_exists_but_calls_empty(monkeypatch, tm
 
     control.load_variants(args)
 
+    return statements
+
+
+def test_load_variants_recovers_if_ledger_exists_but_calls_empty(monkeypatch, tmp_path):
+    statements = _load_ledgered_sample_without_calls(monkeypatch, tmp_path, "none")
     assert any("INSERT INTO default.variant_call" in s for s in statements)
+
+
+def test_load_variants_does_not_retry_a_ledgered_sample_whose_calls_were_all_filtered(monkeypatch, tmp_path):
+    # known_common can legitimately load zero rows (every call at a common site); a rerun must
+    # not read the Parquet again or write a second ledger row
+    statements = _load_ledgered_sample_without_calls(monkeypatch, tmp_path, "known_common")
+    assert not any("INSERT INTO" in s or "FROM s3" in s for s in statements)
 
 
 def _process_script(name):
@@ -475,3 +514,103 @@ def test_sample_scope_includes_alias_when_present():
     assert "usable.collect { it.sample_alias }" in text
     assert "scope_sample_ids = params.annotation_scope == 'samples' ? scopeIds.join(',') : ''" in text
 
+
+
+def _load_with_annotation_tables(monkeypatch, tmp_path, tables_present, call_filter="known_common"):
+    """Run load_variants against a fake ClickHouse and return the INSERT INTO variant_call text."""
+    import json
+
+    import variant_ingest.ingest
+
+    local_root = tmp_path / "published"
+    (local_root / "sample-test").mkdir(parents=True)
+    (local_root / "sample-test" / "manifest.json").write_text(json.dumps({"alt_calls": 10}))
+    monkeypatch.setattr(variant_ingest.ingest, "load_clickhouse", lambda *args: None)
+    statements = []
+
+    def fake_sql(client, url, database, statement):
+        statements.append(statement)
+        if "FROM system.tables" in statement:
+            return "2" if tables_present else "0"
+        if "SELECT count() FROM s3" in statement:
+            return "10"
+        return "0"
+
+    monkeypatch.setattr(control, "sql", fake_sql)
+    args = type("Args", (), {
+        "sample_id": "sample-test", "local_root": str(local_root),
+        "published_root": "s3://bucket/variants", "source_sha256": "a" * 64,
+        "region": "ap-southeast-3", "clickhouse_url": "http://mock-ch:8123", "database": "default",
+        "output": str(tmp_path / "out.json"), "annotation_pack": "grch38-v3",
+        "completion_table": "variant_annotation_complete", "call_filter": call_filter,
+    })()
+    control.load_variants(args)
+    inserts = [s for s in statements if "INSERT INTO default.variant_call" in s]
+    assert len(inserts) == 1
+    return inserts[0], json.loads((tmp_path / "out.json").read_text())
+
+
+def test_load_variants_skips_calls_at_known_common_sites(monkeypatch, tmp_path):
+    insert, receipt = _load_with_annotation_tables(monkeypatch, tmp_path, tables_present=True)
+    # drops only sites annotated in this pack that have no detail row, bounded by this sample's ids;
+    # joins, not IN / NOT IN, so grace_hash applies (the sets cost 2.6 GiB for a 5M-call sample)
+    assert " IN (" not in insert and "NOT IN" not in insert
+    assert "LEFT SEMI JOIN (SELECT variant_id FROM s3(" in insert
+    assert insert.count("LEFT ANTI JOIN") == 3  # detail, common sites, this sample's existing rows
+    assert "default.variant_annotation_complete" in insert
+    assert "default.variant_annotation_detail" in insert
+    assert insert.count("annotation_pack = 'grch38-v3'") == 2
+    assert receipt["call_filter"] == "known_common" and receipt["calls_in_parquet"] == 10
+
+
+def test_load_variants_keeps_every_call_without_annotation_tables_or_when_disabled(monkeypatch, tmp_path):
+    # first ever run: the annotation tables do not exist yet, so nothing can be known-common
+    insert, _ = _load_with_annotation_tables(monkeypatch, tmp_path / "a", tables_present=False)
+    assert insert.count("LEFT ANTI JOIN") == 1 and "variant_annotation_complete" not in insert
+    insert, receipt = _load_with_annotation_tables(monkeypatch, tmp_path / "b", tables_present=True, call_filter="none")
+    assert "variant_annotation_detail" not in insert and receipt["call_filter"] == "none"
+
+
+def test_annotation_loader_adds_columns_before_changing_their_codec(monkeypatch, tmp_path):
+    import gzip
+
+    for name in ("base", "detail"):
+        with gzip.open(tmp_path / f"{name}.vcf.gz", "wt") as handle:
+            handle.write("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
+    statements = []
+    monkeypatch.setattr(control, "sql", lambda client, url, database, statement: statements.append(statement) or "")
+
+    class DummyClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(control.httpx, "Client", DummyClient)
+    args = type("Args", (), {
+        "base_vcf": str(tmp_path / "base.vcf.gz"), "detail_vcf": str(tmp_path / "detail.vcf.gz"),
+        "annotation_pack": "grch38-v3", "assembly": "GRCh38", "clickhouse_url": "http://mock-ch:8123",
+        "database": "default", "completion_table": "variant_annotation_complete",
+        "output": str(tmp_path / "receipt.json"),
+    })()
+    control.load_annotations(args)
+
+    for table in ("variant_annotation_detail", "variant_annotation"):
+        add = statements.index(f"ALTER TABLE default.{table} ADD COLUMN IF NOT EXISTS transcript_records_json String")
+        modify = statements.index(f"ALTER TABLE default.{table} MODIFY COLUMN transcript_records_json CODEC(ZSTD(1))")
+        assert add < modify
+
+
+def test_parser_call_filter_defaults_to_known_common_and_accepts_none():
+    base = ["load-variants", "--local-root", "r", "--published-root", "p", "--clickhouse-url", "u",
+            "--database", "d", "--region", "x", "--annotation-pack", "grch38-v3",
+            "--sample-id", "s", "--source-sha256", "h", "--output", "o"]
+    assert control.parser().parse_args(base).call_filter == "known_common"
+    assert control.parser().parse_args(base).completion_table == "variant_annotation_complete"
+    assert control.parser().parse_args(base + ["--call-filter", "none"]).call_filter == "none"
+    with pytest.raises(SystemExit):
+        control.parser().parse_args(base + ["--call-filter", "all"])

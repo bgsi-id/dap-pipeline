@@ -85,17 +85,19 @@ def load_variants(args: argparse.Namespace) -> None:
     ddl = f"""
 CREATE TABLE IF NOT EXISTS {args.database}.variant_dim
 (
-  variant_id String, assembly LowCardinality(String), contig LowCardinality(String),
+  variant_id String CODEC(ZSTD(1)), assembly LowCardinality(String), contig LowCardinality(String),
   position Int64, xpos Int64, ref String, alt String, variant_type LowCardinality(String)
 ) ENGINE = ReplacingMergeTree
 ORDER BY variant_id;
 CREATE TABLE IF NOT EXISTS {args.database}.variant_call
 (
   release_id LowCardinality(String), batch_id String, sample_id String,
-  variant_id String, alt_dosage Int8, genotype String,
+  variant_id String CODEC(ZSTD(1)), alt_dosage Int8, genotype String,
   zygosity LowCardinality(String), phased Bool, phase_set Nullable(String),
-  dp Nullable(Int32), gq Nullable(Int32), ad_ref Nullable(Int32), ad_alt Nullable(Int32),
-  vaf Nullable(Float32), qual Nullable(Float64), filter LowCardinality(String),
+  dp Nullable(Int32) CODEC(ZSTD(1)), gq Nullable(Int32) CODEC(ZSTD(1)),
+  ad_ref Nullable(Int32) CODEC(ZSTD(1)), ad_alt Nullable(Int32) CODEC(ZSTD(1)),
+  vaf Nullable(Float32) CODEC(ZSTD(1)), qual Nullable(Float32) CODEC(ZSTD(1)),
+  filter LowCardinality(String),
   loaded_at DateTime DEFAULT now()
 ) ENGINE = ReplacingMergeTree(loaded_at)
 ORDER BY (release_id, sample_id, variant_id);
@@ -113,6 +115,13 @@ ORDER BY (sample_id, source_sha256);
         f"ALTER TABLE {args.database}.variant_call ADD COLUMN IF NOT EXISTS ad_ref Nullable(Int32)",
         f"ALTER TABLE {args.database}.variant_call ADD COLUMN IF NOT EXISTS ad_alt Nullable(Int32)",
         f"ALTER TABLE {args.database}.variant_call ADD COLUMN IF NOT EXISTS vaf Nullable(Float32)",
+        # Tables created before the codecs existed. The codec-only form changes metadata,
+        # so it is instant; existing parts are recompressed when ClickHouse merges them.
+        f"ALTER TABLE {args.database}.variant_dim MODIFY COLUMN variant_id CODEC(ZSTD(1))",
+        *[
+            f"ALTER TABLE {args.database}.variant_call MODIFY COLUMN {column} CODEC(ZSTD(1))"
+            for column in ("variant_id", "dp", "gq", "ad_ref", "ad_alt", "vaf", "qual")
+        ],
     ]
     with httpx.Client(timeout=httpx.Timeout(600, connect=5), trust_env=False) as client:
         # ClickHouse HTTP accepts one DDL statement per request.
@@ -137,7 +146,11 @@ ORDER BY (sample_id, source_sha256);
             ).strip()
             or 0
         )
-        if int(already or 0) == 0 or (expected_alt_calls > 0 and existing_calls == 0):
+        # Retry a ledgered sample with no calls only when nothing is filtered: with known_common a
+        # sample whose calls are all at common sites legitimately ends with zero rows, and would
+        # otherwise be re-read from S3 and re-ledgered on every rerun.
+        recover_empty = args.call_filter == "none" and expected_alt_calls > 0 and existing_calls == 0
+        if int(already or 0) == 0 or recover_empty:
             call_count = 0
             call_error = None
             for attempt in range(1, 13):
@@ -167,6 +180,33 @@ ORDER BY (sample_id, source_sha256);
                     f"ClickHouse observed 0 calls from {call_source}, but manifest expected {expected_alt_calls} alt_calls"
                 )
 
+            common_join = ""
+            if args.call_filter == "known_common" and int(sql(
+                client, args.clickhouse_url, args.database,
+                f"SELECT count() FROM system.tables WHERE database = '{args.database}' "
+                f"AND name IN ('{args.completion_table}', 'variant_annotation_detail')",
+            ).strip() or 0) == 2:
+                # Skip calls at sites already annotated in this pack that have no detail row: the
+                # pipeline only gives a site detail when it is rare, a ClinVar P/LP hit or a
+                # SpliceAI hit, and the findings queries only ever return sites with a detail row.
+                # Sites not yet annotated are kept, so a site is never dropped on a guess.
+                # Joins rather than IN/NOT IN: those build in-memory sets of every id (2.6 GiB peak
+                # for a 5M-call sample, against the 2.8 GB query cap), joins honour the
+                # grace_hash / max_bytes_in_join settings in sql() and stay near 1 GiB.
+                # The complete side is bounded to this sample's sites by the SEMI JOIN.
+                pack = args.annotation_pack.replace("'", "''")
+                common_join = f"""
+LEFT ANTI JOIN
+(
+  SELECT c.variant_id AS variant_id
+  FROM {args.database}.{args.completion_table} AS c
+  LEFT SEMI JOIN (SELECT variant_id FROM s3('{call_source}', 'Parquet')) AS i ON c.variant_id = i.variant_id
+  LEFT ANTI JOIN
+  (
+    SELECT variant_id FROM {args.database}.variant_annotation_detail WHERE annotation_pack = '{pack}'
+  ) AS d ON c.variant_id = d.variant_id
+  WHERE c.annotation_pack = '{pack}'
+) AS common ON s.variant_id = common.variant_id"""
             if call_count:
                 sql(
                     client,
@@ -182,7 +222,7 @@ FROM
   -- then collapses them to one), so the sample loads with no calls.
   SELECT release_id,batch_id,sample_id,variant_id,alt_dosage,genotype,zygosity,phased,phase_set,dp,gq,ad_ref,ad_alt,vaf,qual,filter
   FROM s3('{call_source}', 'Parquet')
-) AS s
+) AS s{common_join}
 LEFT ANTI JOIN
 (
   SELECT release_id, sample_id, variant_id
@@ -200,12 +240,22 @@ ON s.release_id = existing.release_id AND s.sample_id = existing.sample_id AND s
                 f"('{safe_manifest}','{safe_sample}','{safe_hash}')",
             )
 
+        loaded_calls = int(
+            sql(
+                client, args.clickhouse_url, args.database,
+                f"SELECT count() FROM {args.database}.variant_call WHERE sample_id='{safe_sample}'",
+            ).strip() or 0
+        )
+
     Path(args.output).write_text(
         json.dumps(
             {
                 "sample_id": args.sample_id,
                 "source_sha256": args.source_sha256,
                 "manifest_uri": manifest_uri,
+                "call_filter": args.call_filter,
+                "calls_in_parquet": expected_alt_calls,
+                "calls_loaded": loaded_calls,
                 "status": "loaded",
             },
             indent=2,
@@ -474,7 +524,7 @@ def load_annotations(args: argparse.Namespace) -> None:
     ddl = [
         f"""CREATE TABLE IF NOT EXISTS {base_table}
 (
-  variant_id String,
+  variant_id String CODEC(ZSTD(1)),
   annotation_pack String,
   gnomad_af Nullable(Float64),
   gnomad_af_max Nullable(Float64),
@@ -496,7 +546,7 @@ def load_annotations(args: argparse.Namespace) -> None:
 ENGINE = ReplacingMergeTree(annotated_at) ORDER BY (annotation_pack, variant_id)""",
         f"""CREATE TABLE IF NOT EXISTS {detail_table}
 (
-  variant_id String,
+  variant_id String CODEC(ZSTD(1)),
   annotation_pack String,
   hgnc Nullable(String),
   hgnc_id Nullable(String),
@@ -512,13 +562,13 @@ ENGINE = ReplacingMergeTree(annotated_at) ORDER BY (annotation_pack, variant_id)
   vep_lof_flags Nullable(String),
   scores Map(String, Float32),
   attributes Map(String, String),
-  transcript_records_json String,
+  transcript_records_json String CODEC(ZSTD(1)),
   annotated_at DateTime DEFAULT now()
 )
 ENGINE = ReplacingMergeTree(annotated_at) ORDER BY (annotation_pack, variant_id)""",
         f"""CREATE TABLE IF NOT EXISTS {serving_table}
 (
-  variant_id String,
+  variant_id String CODEC(ZSTD(1)),
   annotation_pack String,
   hgnc Nullable(String),
   hgnc_id Nullable(String),
@@ -546,13 +596,13 @@ ENGINE = ReplacingMergeTree(annotated_at) ORDER BY (annotation_pack, variant_id)
   spliceai_dl Nullable(Float32),
   scores Map(String, Float32),
   attributes Map(String, String),
-  transcript_records_json String,
+  transcript_records_json String CODEC(ZSTD(1)),
   annotated_at DateTime DEFAULT now()
 )
 ENGINE = ReplacingMergeTree(annotated_at) ORDER BY (annotation_pack, variant_id)""",
         f"""CREATE TABLE IF NOT EXISTS {completion_table}
 (
-  variant_id String,
+  variant_id String CODEC(ZSTD(1)),
   annotation_pack String,
   completed_at DateTime DEFAULT now()
 )
@@ -697,6 +747,15 @@ ENGINE = ReplacingMergeTree(completed_at) ORDER BY (annotation_pack, variant_id)
         for column, column_type in serving_columns.items():
             sql(client, args.clickhouse_url, args.database,
                 f"ALTER TABLE {serving_table} ADD COLUMN IF NOT EXISTS {column} {column_type}")
+        # Codec-only ALTERs are metadata changes; existing parts are recompressed by merges.
+        # They run after the ADD COLUMNs: a table created before transcript_records_json existed
+        # has no such column to modify until it is added above.
+        for table in (base_table, detail_table, serving_table, completion_table):
+            sql(client, args.clickhouse_url, args.database,
+                f"ALTER TABLE {table} MODIFY COLUMN variant_id CODEC(ZSTD(1))")
+        for table in (detail_table, serving_table):
+            sql(client, args.clickhouse_url, args.database,
+                f"ALTER TABLE {table} MODIFY COLUMN transcript_records_json CODEC(ZSTD(1))")
         base_count = send_json_rows(client, args.clickhouse_url, args.database, base_table, base_rows())
         # This projection makes every base site immediately visible to the API
         # and also acts as the annotation-pack anti-join authority.
@@ -763,6 +822,9 @@ def parser() -> argparse.ArgumentParser:
     load.add_argument("--clickhouse-url", required=True)
     load.add_argument("--database", required=True)
     load.add_argument("--region", required=True)
+    load.add_argument("--annotation-pack", required=True)
+    load.add_argument("--completion-table", default="variant_annotation_complete")
+    load.add_argument("--call-filter", choices=("known_common", "none"), default="known_common")
     load.add_argument("--sample-id", required=True)
     load.add_argument("--source-sha256", required=True)
     load.add_argument("--output", required=True)

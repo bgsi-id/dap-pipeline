@@ -39,6 +39,9 @@ params.aws_region = 'ap-southeast-3'
 params.clickhouse_url = 'http://dap-ch:8123'
 params.clickhouse_database = 'default'
 params.annotation_completion_table = 'variant_annotation_complete'
+// 'known_common': load only calls the console can show (drop calls at sites already annotated
+// in this pack with no detail row). 'none': load every call, as before.
+params.call_filter = 'known_common'
 // Long annotation steps run on on-demand nodes: a spot node tends to be reclaimed
 // after ~30 min, which kills the task and restarts it from zero. Both keys are
 // set because the platform default also pins the spot pool label; if the two
@@ -204,6 +207,9 @@ process LOAD_VARIANTS {
       --clickhouse-url '${params.clickhouse_url}' \
       --database '${params.clickhouse_database}' \
       --region '${params.aws_region}' \
+      --annotation-pack '${params.annotation_pack}' \
+      --completion-table '${params.annotation_completion_table}' \
+      --call-filter '${params.call_filter}' \
       --sample-id '${sample_id}' \
       --source-sha256 '${vcf_sha256}' \
       --output '${sample_id}.load.json'
@@ -667,6 +673,9 @@ workflow {
     safe_component(params.release_id, 'release_id')
     safe_component(params.batch_id, 'batch_id')
     safe_component(params.annotation_pack, 'annotation_pack')
+    if (!(params.call_filter in ['known_common', 'none'])) {
+        error "call_filter must be 'known_common' or 'none'"
+    }
     if (!(params.annotation_scope in ['cohort', 'samples'])) {
         error "annotation_scope must be 'cohort' or 'samples'"
     }
