@@ -27,6 +27,93 @@ SUPPORT_COLOR = "#0f766e"
 ARC_SEGMENTS_MAX = 48
 
 
+LINEAGE_PALETTE = {
+    "lineage1": "#E69F00",
+    "lineage2": "#0072B2",
+    "lineage3": "#009E73",
+    "lineage4": "#D55E00",
+    "lineage5": "#CC79A7",
+    "lineage6": "#56B4E9",
+    "lineage7": "#F0E442",
+    "lineage8": "#8B5CF6",
+    "lineage9": "#0F766E",
+    "Reference": LABEL_COLOR,
+}
+DR_MARKERS = {
+    "Susceptible": ("#10B981", "o"),
+    "HR-TB": ("#F59E0B", "s"),
+    "RR-TB": ("#F59E0B", "D"),
+    "MDR-TB": ("#EF4444", "^"),
+    "Pre-XDR-TB": ("#991B1B", "v"),
+    "XDR-TB": ("#7C3AED", "P"),
+    "Reference": (LABEL_COLOR, "*"),
+}
+DEFAULT_LINEAGE_COLOR = "#6B7280"
+UNKNOWN_LABEL = "Unknown"
+FALLBACK_CYCLE = ("#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9")
+
+
+def _load_annotations(path_str):
+    if not path_str:
+        return {}
+    path = pathlib.Path(path_str)
+    if not path.is_file():
+        return {}
+    payload = json.loads(path.read_text(encoding=UTF8))
+    samples = payload.get("samples") if isinstance(payload, dict) else None
+    return samples if isinstance(samples, dict) else {}
+
+
+def _lineage_color(lineage, unknown_cache):
+    key = (lineage or "").strip() or UNKNOWN_LABEL
+    if key in LINEAGE_PALETTE:
+        return LINEAGE_PALETTE[key]
+    low = key.lower()
+    for base, color in LINEAGE_PALETTE.items():
+        if low.startswith(base.lower()):
+            return color
+    if key not in unknown_cache:
+        unknown_cache[key] = FALLBACK_CYCLE[len(unknown_cache) % len(FALLBACK_CYCLE)]
+    return unknown_cache[key]
+
+
+def _draw_tip_annotations(ax, tip_coords, annotations):
+    if not annotations or not tip_coords:
+        return
+    unknown_cache = {}
+    legend_entries = {}
+    for name, tx, ty in tip_coords:
+        info = annotations.get(name) or {}
+        lin = (info.get("main_lineage") or UNKNOWN_LABEL).strip() or UNKNOWN_LABEL
+        dr = (info.get("drtype") or UNKNOWN_LABEL).strip() or UNKNOWN_LABEL
+        lin_color = _lineage_color(lin, unknown_cache)
+        dr_edge, marker = DR_MARKERS.get(dr, (lin_color, "o"))
+        legend_entries[lin] = lin_color
+        if hasattr(ax, "scatter"):
+            ax.scatter(
+                [tx],
+                [ty],
+                s=22.0,
+                c=[lin_color],
+                edgecolors=[dr_edge],
+                linewidths=0.9,
+                marker=marker,
+                zorder=4,
+            )
+        else:
+            ax.plot([tx], [ty], marker="o", linestyle="None", color=lin_color, markersize=4.5)
+
+    if legend_entries and hasattr(ax, "plot") and hasattr(ax, "legend"):
+        handles = []
+        for label in sorted(legend_entries.keys()):
+            color = legend_entries[label]
+            line_obj = ax.plot([], [], marker="o", linestyle="None", color=color, markersize=6, label=label)
+            if line_obj:
+                handles.append(line_obj[0])
+        if handles:
+            ax.legend(handles=handles, title="Lineage", loc="upper right", frameon=True, fontsize=7.0, title_fontsize=7.5)
+
+
 class TreeNode(object):
     """Lightweight Newick tree node."""
 
@@ -293,7 +380,7 @@ def _build_circular_segments(preorder, n_taxa):
     return segments
 
 
-def _draw_rectangular(plt, line_collection_cls, meta, title):
+def _draw_rectangular(plt, line_collection_cls, meta, title, annotations=None):
     n_taxa = meta["n_taxa"]
     max_depth = meta["max_depth"]
     fig_height = max(5.0, min(40.0, n_taxa * 0.24 + 1.8))
@@ -301,11 +388,13 @@ def _draw_rectangular(plt, line_collection_cls, meta, title):
     segments = _build_rectangular_segments(meta["preorder"])
     ax.add_collection(line_collection_cls(segments, colors=BRANCH_COLOR, linewidths=1.0))
 
-    label_pad = max_depth * 0.015
+    label_pad = max_depth * 0.025 if annotations else max_depth * 0.015
     support_pad = max_depth * 0.008
     font_size = 8.5 if n_taxa <= 35 else 7.0
+    tip_coords = []
     for node in meta["preorder"]:
         if node.is_leaf:
+            tip_coords.append((node.name, node.x, node.y))
             ax.text(
                 node.x + label_pad,
                 node.y,
@@ -327,6 +416,9 @@ def _draw_rectangular(plt, line_collection_cls, meta, title):
                     fontsize=max(5.5, font_size - 2.0),
                     color=SUPPORT_COLOR,
                 )
+
+    if annotations:
+        _draw_tip_annotations(ax, tip_coords, annotations)
 
     if meta["has_branch_lengths"]:
         bar = _nice_scale_length(max_depth)
@@ -350,7 +442,7 @@ def _draw_rectangular(plt, line_collection_cls, meta, title):
     return fig
 
 
-def _draw_circular(plt, line_collection_cls, meta, title):
+def _draw_circular(plt, line_collection_cls, meta, title, annotations=None):
     n_taxa = meta["n_taxa"]
     max_depth = meta["max_depth"]
     show_labels = meta["show_tip_labels"]
@@ -360,9 +452,17 @@ def _draw_circular(plt, line_collection_cls, meta, title):
     lw = 0.7 if n_taxa <= 300 else (0.45 if n_taxa <= 1000 else 0.3)
     ax.add_collection(line_collection_cls(segments, colors=BRANCH_COLOR, linewidths=lw))
 
+    two_pi = 2.0 * math.pi
+    tip_coords = []
+    if annotations:
+        for node in meta["preorder"]:
+            if node.is_leaf:
+                theta = two_pi * (node.y / n_taxa)
+                tip_coords.append((node.name, node.x * math.cos(theta), node.x * math.sin(theta)))
+        _draw_tip_annotations(ax, tip_coords, annotations)
+
     if show_labels:
-        two_pi = 2.0 * math.pi
-        radius_pad = max_depth * 1.02
+        radius_pad = max_depth * 1.035 if annotations else max_depth * 1.02
         font_size = max(3.5, min(6.5, 750.0 / float(n_taxa)))
         for node in meta["preorder"]:
             if not node.is_leaf:
@@ -418,7 +518,7 @@ def _draw_circular(plt, line_collection_cls, meta, title):
     return fig
 
 
-def render_tree_files(treefile, out_prefix, title_prefix="", out_meta=None):
+def render_tree_files(treefile, out_prefix, title_prefix="", out_meta=None, annotations=None):
     text = pathlib.Path(treefile).read_text(encoding=UTF8)
     root = parse_newick(text)
     meta = compute_layout(root)
@@ -433,9 +533,9 @@ def render_tree_files(treefile, out_prefix, title_prefix="", out_meta=None):
     title = "{} — {} isolates ({})".format(base_title, meta["n_taxa"], meta["layout"])
 
     if meta["layout"] == "rectangular":
-        fig = _draw_rectangular(plt, LineCollection, meta, title)
+        fig = _draw_rectangular(plt, LineCollection, meta, title, annotations=annotations)
     else:
-        fig = _draw_circular(plt, LineCollection, meta, title)
+        fig = _draw_circular(plt, LineCollection, meta, title, annotations=annotations)
 
     prefix_path = pathlib.Path(out_prefix)
     prefix_path.parent.mkdir(parents=True, exist_ok=True)
@@ -452,6 +552,7 @@ def render_tree_files(treefile, out_prefix, title_prefix="", out_meta=None):
         "show_tip_labels": meta["show_tip_labels"],
         "has_branch_lengths": meta["has_branch_lengths"],
         "max_depth": meta["max_depth"],
+        "annotated": bool(annotations),
         "files": written,
     }
     if out_meta:
@@ -467,13 +568,16 @@ def main(argv=None):
     parser.add_argument("--out-prefix", required=True)
     parser.add_argument("--title", default="")
     parser.add_argument("--out-meta", default="")
+    parser.add_argument("--annotations", default="")
     args = parser.parse_args(argv)
     try:
+        annotations = _load_annotations(args.annotations)
         render_tree_files(
             args.treefile,
             args.out_prefix,
             title_prefix=args.title,
             out_meta=args.out_meta or None,
+            annotations=annotations or None,
         )
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         print("ERROR: {}".format(exc), file=sys.stderr)

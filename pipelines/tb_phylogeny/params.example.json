@@ -1,6 +1,9 @@
 {
   "analysis_id": "mtb-vcf-tree-01",
+  "analysis_mode": "standard",
   "mask_dr_loci": true,
+  "min_depth": 10,
+  "max_missing_pct": 10,
   "min_qual": 30,
   "model": "GTR+G",
   "bootstrap_replicates": 1000,

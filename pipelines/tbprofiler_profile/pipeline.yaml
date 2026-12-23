@@ -1,15 +1,16 @@
 schema_version: "1.0"
 id: tbprofiler-profile
 name: TB-Profiler resistance and lineage profiling
-version: 0.4.2
+version: 0.5.0
 description: >-
   Detect Mycobacterium tuberculosis drug resistance and lineage from
   Illumina short-read or Oxford Nanopore (ONT) / PacBio long-read WGS FASTQ
-  (from either a governed dataset/cohort pack or uploaded project FASTQ files)
-  using TB-Profiler, with selectable latest (v7.0.1 WHO v3 catalogue + batch
-  collate) or legacy (v3.0.8) engine versions. After a run finishes, open
-  results/qc_summary.csv first (checks depth so empty or low-coverage reads
-  are flagged instead of being misread as Susceptible), then
+  (from a governed dataset/cohort pack, uploaded project FASTQ files, or a
+  batch FASTQ folder via fastq_dir_uri) using TB-Profiler, with selectable
+  latest (v7.0.1 WHO v3 catalogue + batch collate + whole-genome VCF and
+  per-sample lowcov BED masks) or legacy (v3.0.8) engine versions. After a run
+  finishes, open results/qc_summary.csv first (checks depth so empty or
+  low-coverage reads are flagged instead of being misread as Susceptible), then
   results/tbprofiler.csv or results/<sample>/results/<sample>.results.csv
   (all previewable inline in My Data).
 engine: nextflow
@@ -103,12 +104,24 @@ parameters:
   - name: call_whole_genome
     label: Call whole-genome variants (for phylogeny)
     description: >-
-      Turn ON if you plan to build a phylogenetic tree from this run's VCF
-      outputs (latest v7.0.1 only). Keep OFF for faster routine
-      drug-resistance and lineage profiling.
+      Keep ON (recommended for latest v7.0.1) so each sample also outputs a
+      whole-genome VCF alongside per-sample low-coverage BED masks ready for
+      tb-phylogeny. Turn OFF only for faster targeted drug-resistance screening.
     type: boolean
-    default: false
+    default: true
     required: false
+  - name: min_depth
+    label: Minimum depth threshold for low-coverage mask
+    description: >-
+      H37Rv positions covered below this read depth are recorded in
+      results/<sample>/coverage/<sample>.lowcov.bed.gz so downstream
+      phylogenetics masks uncovered sites as N instead of H37Rv reference.
+    type: integer
+    default: 10
+    minimum: 1
+    maximum: 1000
+    required: false
+    advanced: true
   - name: generate_itol
     label: Generate iTOL annotation files
     description: >-
@@ -121,6 +134,8 @@ parameters:
 outputs:
   - {name: bam, path: "results/*/bam/*.bam", media_type: application/octet-stream}
   - {name: bam_index, path: "results/*/bam/*.bam.bai", media_type: application/octet-stream}
+  - {name: lowcov_bed, path: "results/*/coverage/*.lowcov.bed.gz", media_type: application/gzip}
+  - {name: coverage_stats, path: "results/*/coverage/*.coverage_stats.json", media_type: application/json}
   - {name: vcf, path: "results/*/vcf/*.vcf.gz", media_type: application/gzip}
   - {name: json, path: "results/*/results/*.json", media_type: application/json}
   - {name: csv, path: "results/*/results/*.csv", media_type: text/csv}

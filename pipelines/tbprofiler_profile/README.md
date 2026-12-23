@@ -58,27 +58,34 @@ outputs.
    (supporting plain 64-hex or `sha256:` prefixed values).
 4. Run `tb-profiler profile --platform <platform> --csv --txt` per sample (on
    `latest`, using container-local `--temp` scratch and `--ram` sized to the
-   pod allocation, optional `--call_whole_genome` when `call_whole_genome` is
-   enabled for downstream phylogeny, and automatic single retry via `--no_delly`
-   if `delly` cannot estimate library parameters on sparse/targeted libraries)
-   and ensure `bam/*.bam.bai` is indexed.
+   pod allocation, `--call_whole_genome` enabled by default for downstream
+   phylogenetics, and automatic single retry via `--no_delly` if `delly` cannot
+   estimate library parameters on sparse/targeted libraries), index `bam/*.bam`,
+   and compute per-sample low-coverage intervals (`depth < min_depth`, default
+   `10x`) via `samtools depth -aa` into `coverage/<sample>.lowcov.bed.gz` and
+   `coverage/<sample>.coverage_stats.json`.
 5. On `latest`, run `tb-profiler collate` across all samples to publish
    cohort-wide TSV/CSV resistance & lineage tables (`results/tbprofiler.txt`,
    `results/tbprofiler.csv`, and variant matrices), plus `--itol` annotation
    files under `results/itol/` when `generate_itol` is enabled (default `true`).
-6. Build `results/run.json` recording `batch_id`, `tbprofiler_version_profile`,
-   `platform`, exact `tbprofiler_version` and `db_version`, `samples`,
-   `sample_map`, and per-sample `sample_summaries`.
+6. Build `results/qc_summary.csv` and `results/run.json` recording `batch_id`,
+   `tbprofiler_version_profile`, `platform`, exact `tbprofiler_version` and
+   `db_version`, `samples`, `sample_map`, and per-sample `sample_summaries`
+   (including `genome_breadth_10x_pct` and `genome_mean_depth`).
 
 ## Inputs
 
-This pipeline supports two mutually exclusive input modes:
+This pipeline supports three mutually exclusive input modes:
 
 1. **Governed dataset / cohort pack (`dap_input_manifest`):**
    `urn:bgsi:dap:resolved-inputs:1` containing one or more governed samples.
    Each sample requires a `fastq_r1` asset; `fastq_r2` is optional and used
    for paired-end Illumina sequencing.
-2. **Uploaded project FASTQ files (`reads_r1_uri` + optional `reads_r2_uri`):**
+2. **Batch FASTQ folder (`fastq_dir_uri`):**
+   Processes all `*.fastq.gz` / `*.fq.gz` / `*.fastq` / `*.fq` isolates inside a
+   folder, automatically pairing Illumina `_R1`/`_R2` (`_1`/`_2`) mates or
+   handling single-end ONT Nanopore / PacBio reads.
+3. **Uploaded single-sample project FASTQ files (`reads_r1_uri` + optional `reads_r2_uri`):**
    Hospital hubs (e.g. RSPI Sulianti Saroso for single-end ONT Nanopore or
    RSUP Persahabatan for paired-end Illumina) can launch TB-Profiler directly
    on FASTQ files uploaded into their DAP project storage without requiring a
@@ -91,6 +98,8 @@ Example user-visible parameters are in `params.example.json`.
 
 - `results/<sample_label>/bam/*.bam` — alignment against H37Rv.
 - `results/<sample_label>/bam/*.bam.bai` — BAM index.
+- `results/<sample_label>/coverage/*.lowcov.bed.gz` — 0-based BED intervals with coverage below `min_depth` (`10x` default) for reference-bias-free consensus building in `tb-phylogeny`.
+- `results/<sample_label>/coverage/*.coverage_stats.json` — whole-genome breadth and mean depth metrics.
 - `results/<sample_label>/vcf/*.vcf.gz` — variant calls against H37Rv.
 - `results/<sample_label>/results/*.json` — per-sample resistance/lineage JSON.
 - `results/<sample_label>/results/*.csv` — per-sample tabular CSV report.

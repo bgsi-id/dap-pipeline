@@ -34,7 +34,7 @@ def test_pipeline_descriptor_contract():
     descriptor = yaml.safe_load(PIPELINE_YAML.read_text(encoding="utf-8"))
 
     assert descriptor["id"] == "tbprofiler-profile"
-    assert descriptor["version"] == "0.4.2"
+    assert descriptor["version"] == "0.5.0"
     assert descriptor["engine"] == "nextflow"
     assert descriptor["entrypoint"] == "main.nf"
     assert descriptor["execution"]["compute_profiles"] == ["standard", "high-memory"]
@@ -67,8 +67,12 @@ def test_pipeline_descriptor_contract():
     assert params["platform"]["default"] == "illumina"
 
     assert params["call_whole_genome"]["type"] == "boolean"
-    assert params["call_whole_genome"]["default"] is False
+    assert params["call_whole_genome"]["default"] is True
     assert params["call_whole_genome"]["required"] is False
+
+    assert params["min_depth"]["type"] == "integer"
+    assert params["min_depth"]["default"] == 10
+    assert params["min_depth"]["advanced"] is True
 
     assert params["generate_itol"]["type"] == "boolean"
     assert params["generate_itol"]["default"] is True
@@ -78,6 +82,8 @@ def test_pipeline_descriptor_contract():
     assert outputs == {
         "bam": "results/*/bam/*.bam",
         "bam_index": "results/*/bam/*.bam.bai",
+        "lowcov_bed": "results/*/coverage/*.lowcov.bed.gz",
+        "coverage_stats": "results/*/coverage/*.coverage_stats.json",
         "vcf": "results/*/vcf/*.vcf.gz",
         "json": "results/*/results/*.json",
         "csv": "results/*/results/*.csv",
@@ -94,8 +100,9 @@ def test_pipeline_descriptor_contract():
     example = json.loads(PARAMS_EXAMPLE.read_text(encoding="utf-8"))
     assert example["tbprofiler_version"] == "latest"
     assert example["platform"] == "illumina"
-    assert example["call_whole_genome"] is False
+    assert example["call_whole_genome"] is True
     assert example["generate_itol"] is True
+    assert example["min_depth"] == 10
 
 
 def test_catalog_validation_and_dual_image_discovery():
@@ -127,7 +134,7 @@ def test_nextflow_config_declares_nf_amazon_and_both_images():
     config_text = NEXTFLOW_CONFIG.read_text(encoding="utf-8")
 
     assert re.search(r"plugins\s*\{\s*id\s+'nf-amazon@3\.9\.2'\s*\}", config_text)
-    assert "version = '0.4.2'" in config_text
+    assert "version = '0.5.0'" in config_text
     assert "params.tbprofiler_image = 'quay.io/biocontainers/tb-profiler:7.0.1--pyhdfd78af_0'" in config_text
     assert "params.tbprofiler_legacy_image = 'quay.io/biocontainers/tb-profiler:3.0.8--pypyh5e36f6f_0'" in config_text
 
@@ -139,16 +146,21 @@ def test_main_nf_supports_dual_version_platform_efficiency_and_collate():
     assert "def resolve_version_profile(" in nf_text
     assert "def resolve_platform(" in nf_text
     assert "def resolve_bool(" in nf_text
+    assert "def resolve_min_depth(" in nf_text
     assert "def selected_tbprofiler_image(" in nf_text
     assert "def resolve_input_records(" in nf_text
+    assert "def discover_fastq_folder(" in nf_text
+    assert "def classify_illumina_mate(" in nf_text
     assert "def derive_sample_name_from_uri(" in nf_text
+    assert "params.fastq_dir_uri = null" in nf_text
     assert "params.reads_r1_uri = null" in nf_text
     assert "params.reads_r2_uri = null" in nf_text
     assert "params.sample_name = null" in nf_text
-    assert "params.call_whole_genome = false" in nf_text
+    assert "params.call_whole_genome = true" in nf_text
     assert "params.generate_itol = true" in nf_text
-    assert "Supply either dap_input_manifest or reads_r1_uri, not both" in nf_text
-    assert "Either dap_input_manifest or reads_r1_uri is required" in nf_text
+    assert "params.min_depth = 10" in nf_text
+    assert "Supply only one of dap_input_manifest, fastq_dir_uri, or reads_r1_uri" in nf_text
+    assert "One of dap_input_manifest, fastq_dir_uri, or reads_r1_uri is required" in nf_text
     assert "reads_r2_uri requires reads_r1_uri" in nf_text
     assert "container { selected_tbprofiler_image(version_profile) }" in nf_text
     assert "versionProfile == 'legacy' && plat == 'pacbio'" in nf_text
@@ -164,13 +176,16 @@ def test_main_nf_supports_dual_version_platform_efficiency_and_collate():
     assert 'grep -q "Delly failed, skipping" profile.log' in nf_text
     assert "--no_delly" in nf_text
 
-    # Mandatory CSV/TXT + BAM index outputs on TBPROFILER_PROFILE
+    # Mandatory CSV/TXT, BAM index, and low-coverage BED outputs on TBPROFILER_PROFILE
     assert "--csv" in nf_text
     assert "--txt" in nf_text
     assert "path('results/*.csv'), emit: csv" in nf_text
     assert "path('results/*.txt'), emit: txt" in nf_text
     assert "path('bam/*.bam.bai'), emit: bam_index" in nf_text
+    assert "path('coverage/*.lowcov.bed.gz'), emit: lowcov_bed" in nf_text
+    assert "path('coverage/*.coverage_stats.json'), emit: coverage_stats" in nf_text
     assert "samtools index" in nf_text
+    assert "samtools depth -aa" in nf_text
     assert "cpus 4" in nf_text
     assert "memory { 12.GB * task.attempt }" in nf_text
 
@@ -179,6 +194,7 @@ def test_main_nf_supports_dual_version_platform_efficiency_and_collate():
     assert "tb-profiler collate --prefix tbprofiler --dir input_results --format txt --temp \"\\${TB_TMP}\" ${itol_flag}" in nf_text
     assert "tb-profiler collate --prefix tbprofiler --dir input_results --format csv" in nf_text
     assert "path 'results/itol/*.itol.txt', optional: true, emit: itol_annotations" in nf_text
+    assert "--coverage-dir input_coverage" in nf_text
     assert "test -s results/tbprofiler.csv" in nf_text
     assert "test -s results/tbprofiler.txt" in nf_text
     assert "bin/build_run_summary.py" in nf_text
@@ -439,6 +455,78 @@ def test_build_run_summary_is_python_36_compatible():
     )
 
 
+def test_build_run_summary_merges_coverage_dir_metrics(tmp_path):
+    summary_mod = _load_script_module(SUMMARY_SCRIPT, "build_run_summary_cov_test")
+    results_dir = tmp_path / "input_results"
+    results_dir.mkdir()
+    coverage_dir = tmp_path / "input_coverage"
+    coverage_dir.mkdir()
+
+    (results_dir / "RSPI_01.results.json").write_text(
+        json.dumps({"id": "RSPI_01", "drtype": "Susceptible", "main_lineage": "lineage2"}),
+        encoding="utf-8",
+    )
+    (coverage_dir / "RSPI_01.coverage_stats.json").write_text(
+        json.dumps(
+            {
+                "sample_label": "RSPI_01",
+                "min_depth": 10,
+                "genome_length": 4411532,
+                "covered_ge_min_depth_bp": 4300000,
+                "lowcov_bp": 111532,
+                "breadth_ge_min_depth_pct": 97.4718,
+                "mean_depth": 52.34,
+            }
+        ),
+        encoding="utf-8",
+    )
+    collated_csv = tmp_path / "tbprofiler.csv"
+    collated_csv.write_text(
+        "sample,target_median_depth,pct_reads_mapped,num_reads_mapped\nRSPI_01,55.0,99.1,180000\n",
+        encoding="utf-8",
+    )
+    meta = {
+        "batch_id": "cov-batch",
+        "version_profile": "latest",
+        "platform": "nanopore",
+        "input_mode": "fastq_folder",
+        "call_whole_genome": True,
+        "generate_itol": True,
+        "min_depth": 10,
+        "sample_records": [{"sample_id": "s3://b/RSPI_01.fq.gz", "sample_label": "RSPI_01"}],
+    }
+    out_json = tmp_path / "results" / "run.json"
+    out_csv = tmp_path / "results" / "qc_summary.csv"
+    rc = summary_mod.main(
+        [
+            "--meta-b64",
+            base64.b64encode(json.dumps(meta).encode("utf-8")).decode("ascii"),
+            "--results-dir",
+            str(results_dir),
+            "--coverage-dir",
+            str(coverage_dir),
+            "--collated-csv",
+            str(collated_csv),
+            "--qc-csv",
+            str(out_csv),
+            "--output",
+            str(out_json),
+        ]
+    )
+    assert rc == 0
+    report = json.loads(out_json.read_text(encoding="utf-8"))
+    assert report["input_mode"] == "fastq_folder"
+    assert report["min_depth"] == 10
+    sample = report["sample_summaries"]["RSPI_01"]
+    assert sample["genome_breadth_10x_pct"] == 97.4718
+    assert sample["genome_mean_depth"] == 52.34
+    assert sample["lowcov_bp"] == 111532
+    with out_csv.open("r", encoding="utf-8", newline="") as handle:
+        rows = {row["sample"]: row for row in csv.DictReader(handle)}
+    assert rows["RSPI_01"]["genome_breadth_10x_pct"] == "97.47"
+    assert rows["RSPI_01"]["genome_mean_depth"] == "52.34"
+
+
 def test_readme_documents_dual_versions_platforms_and_collate():
     readme = README_MD.read_text(encoding="utf-8")
 
@@ -454,5 +542,7 @@ def test_readme_documents_dual_versions_platforms_and_collate():
     assert "sample_map" in readme
     assert "reads_r1_uri" in readme
     assert "reads_r2_uri" in readme
+    assert "fastq_dir_uri" in readme
+    assert "lowcov.bed.gz" in readme
     assert "call_whole_genome" in readme
     assert "generate_itol" in readme
