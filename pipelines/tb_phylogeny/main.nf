@@ -215,12 +215,8 @@ def is_wgs_vcf_name(String name) {
 
 def strip_known_suffix(String name, List suffixes) {
     def lower = name.toLowerCase()
-    for (String suffix : suffixes) {
-        if (lower.endsWith(suffix)) {
-            return name.substring(0, name.length() - suffix.length())
-        }
-    }
-    return name
+    def matched = suffixes.find { suffix -> lower.endsWith(suffix) }
+    return matched ? name.substring(0, name.length() - matched.length()) : name
 }
 
 
