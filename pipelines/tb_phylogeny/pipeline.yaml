@@ -1,7 +1,7 @@
 schema_version: "1.0"
 id: tb-phylogeny
 name: TB phylogenetic tree (VCF folder / IQ-TREE)
-version: 0.2.0
+version: 0.2.1
 description: >-
   Build a maximum-likelihood Mycobacterium tuberculosis phylogenetic tree from
   a project folder of TB-Profiler whole-genome VCFs (or a governed pack of VCFs).

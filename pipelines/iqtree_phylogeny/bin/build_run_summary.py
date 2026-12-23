@@ -12,7 +12,7 @@ import re
 import sys
 
 UTF8 = "utf-8"
-VERSION_RE = re.compile(r"^IQ-TREE\s+(?:multicore\s+)?version\s+([^\s]+)", re.IGNORECASE)
+VERSION_RE = re.compile(r"^IQ-TREE\s+(?:(?:multicore\s+)?version\s+)?([0-9][^\s]*)", re.IGNORECASE)
 BEST_MODEL_RE = re.compile(r"^Model of substitution:\s*(.+)$", re.IGNORECASE)
 LOGL_RE = re.compile(r"^Log-likelihood of the tree:\s*([-+0-9.eE]+)")
 TREE_LEN_RE = re.compile(r"^Total tree length \(sum of branch lengths\):\s*([-+0-9.eE]+)")

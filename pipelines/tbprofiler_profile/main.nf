@@ -266,7 +266,7 @@ def derive_sample_name_from_uri(String uri) {
 
 
 def glob_existing_files(String pattern) {
-    def matched = file(pattern)
+    def matched = files(pattern)
     def items = (matched instanceof Collection) ? matched : (matched ? [matched] : [])
     return items
         .findAll { it != null && !it.name.contains('*') && it.exists() && !it.isDirectory() }
@@ -505,6 +505,7 @@ process TBPROFILER_PROFILE {
     def verify_r2 = (!single_end && reads_r2_sha256) ? "printf '%s  %s\\n' '${reads_r2_sha256}' '${reads_r2}' | sha256sum -c -" : 'true'
     def ram_gb = Math.max(2, (task.memory ? task.memory.toGiga() : 12) - 2)
     def wgs_flag = call_whole_genome ? '--call_whole_genome' : ''
+    def caller_flag = (version_profile == 'latest' && platform == 'nanopore') ? '--caller bcftools' : ''
     def run_cmd = version_profile == 'latest'
         ? """
     TB_TMP="\$(mktemp -d "\${TMPDIR:-/tmp}/tbprofiler.XXXXXX")"
@@ -513,6 +514,7 @@ process TBPROFILER_PROFILE {
       ${input_reads} \\
       --platform '${platform}' \\
       ${wgs_flag} \\
+      ${caller_flag} \\
       --prefix '${sample_label}' \\
       --threads ${task.cpus} \\
       --ram ${ram_gb} \\
@@ -527,6 +529,7 @@ process TBPROFILER_PROFILE {
           ${input_reads} \\
           --platform '${platform}' \\
           ${wgs_flag} \\
+          ${caller_flag} \\
           --no_delly \\
           --prefix '${sample_label}' \\
           --threads ${task.cpus} \\

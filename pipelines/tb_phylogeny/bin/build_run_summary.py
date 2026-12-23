@@ -63,7 +63,7 @@ def build_summary(
 
     summary = {
         "pipeline": "tb-phylogeny",
-        "version": str(meta.get("version") or "0.2.0"),
+        "version": str(meta.get("version") or "0.2.1"),
         "analysis_id": analysis_id,
         "analysis_mode": str(meta.get("analysis_mode") or "standard"),
         "input_mode": str(meta.get("input_mode") or "vcf_folder"),

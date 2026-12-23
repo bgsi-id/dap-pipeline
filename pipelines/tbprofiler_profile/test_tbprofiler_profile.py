@@ -34,7 +34,7 @@ def test_pipeline_descriptor_contract():
     descriptor = yaml.safe_load(PIPELINE_YAML.read_text(encoding="utf-8"))
 
     assert descriptor["id"] == "tbprofiler-profile"
-    assert descriptor["version"] == "0.5.0"
+    assert descriptor["version"] == "0.5.1"
     assert descriptor["engine"] == "nextflow"
     assert descriptor["entrypoint"] == "main.nf"
     assert descriptor["execution"]["compute_profiles"] == ["standard", "high-memory"]
@@ -134,7 +134,7 @@ def test_nextflow_config_declares_nf_amazon_and_both_images():
     config_text = NEXTFLOW_CONFIG.read_text(encoding="utf-8")
 
     assert re.search(r"plugins\s*\{\s*id\s+'nf-amazon@3\.9\.2'\s*\}", config_text)
-    assert "version = '0.5.0'" in config_text
+    assert "version = '0.5.1'" in config_text
     assert "params.tbprofiler_image = 'quay.io/biocontainers/tb-profiler:7.0.1--pyhdfd78af_0'" in config_text
     assert "params.tbprofiler_legacy_image = 'quay.io/biocontainers/tb-profiler:3.0.8--pypyh5e36f6f_0'" in config_text
 
@@ -167,10 +167,13 @@ def test_main_nf_supports_dual_version_platform_efficiency_and_collate():
     assert "callWholeGenome && versionProfile == 'legacy'" in nf_text
     assert "platform in ['nanopore', 'pacbio']" in nf_text
 
-    # Efficiency & resilience on latest: dynamic --ram, local --temp, delly recovery, WGS mode
+    # Efficiency & resilience on latest: dynamic --ram, local --temp, ONT bcftools caller, delly recovery, WGS mode
     assert "--platform '${platform}'" in nf_text
     assert "def wgs_flag = call_whole_genome ? '--call_whole_genome' : ''" in nf_text
     assert nf_text.count("${wgs_flag}") == 2
+    assert "def caller_flag = (version_profile == 'latest' && platform == 'nanopore') ? '--caller bcftools' : ''" in nf_text
+    assert nf_text.count("${caller_flag}") == 2
+    assert "def matched = files(pattern)" in nf_text
     assert "--ram ${ram_gb}" in nf_text
     assert '--temp "\\${TB_TMP}"' in nf_text
     assert 'grep -q "Delly failed, skipping" profile.log' in nf_text

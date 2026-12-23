@@ -82,6 +82,7 @@ def _draw_tip_annotations(ax, tip_coords, annotations):
         return
     unknown_cache = {}
     legend_entries = {}
+    dr_legend_entries = {}
     for name, tx, ty in tip_coords:
         info = annotations.get(name) or {}
         lin = (info.get("main_lineage") or UNKNOWN_LABEL).strip() or UNKNOWN_LABEL
@@ -89,6 +90,8 @@ def _draw_tip_annotations(ax, tip_coords, annotations):
         lin_color = _lineage_color(lin, unknown_cache)
         dr_edge, marker = DR_MARKERS.get(dr, (lin_color, "o"))
         legend_entries[lin] = lin_color
+        if dr in DR_MARKERS or dr != UNKNOWN_LABEL:
+            dr_legend_entries[dr] = (dr_edge, marker)
         if hasattr(ax, "scatter"):
             ax.scatter(
                 [tx],
@@ -103,15 +106,30 @@ def _draw_tip_annotations(ax, tip_coords, annotations):
         else:
             ax.plot([tx], [ty], marker="o", linestyle="None", color=lin_color, markersize=4.5)
 
-    if legend_entries and hasattr(ax, "plot") and hasattr(ax, "legend"):
+    if (legend_entries or dr_legend_entries) and hasattr(ax, "plot") and hasattr(ax, "legend"):
         handles = []
         for label in sorted(legend_entries.keys()):
             color = legend_entries[label]
             line_obj = ax.plot([], [], marker="o", linestyle="None", color=color, markersize=6, label=label)
             if line_obj:
                 handles.append(line_obj[0])
+        for dr_label in sorted(dr_legend_entries.keys()):
+            dr_edge, marker = dr_legend_entries[dr_label]
+            line_obj = ax.plot(
+                [],
+                [],
+                marker=marker,
+                linestyle="None",
+                markerfacecolor="white",
+                markeredgecolor=dr_edge,
+                color=dr_edge,
+                markersize=6,
+                label="DR: {}".format(dr_label),
+            )
+            if line_obj:
+                handles.append(line_obj[0])
         if handles:
-            ax.legend(handles=handles, title="Lineage", loc="upper right", frameon=True, fontsize=7.0, title_fontsize=7.5)
+            ax.legend(handles=handles, title="Lineage & DR", loc="upper right", frameon=True, fontsize=7.0, title_fontsize=7.5)
 
 
 class TreeNode(object):

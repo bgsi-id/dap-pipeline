@@ -226,7 +226,7 @@ def stem_from_vcf_name(String name) {
 
 
 def glob_existing_files(String pattern) {
-    def matched = file(pattern)
+    def matched = files(pattern)
     def items = (matched instanceof Collection) ? matched : (matched ? [matched] : [])
     return items
         .findAll { it != null && !it.name.contains('*') && it.exists() && !it.isDirectory() }
@@ -561,8 +561,8 @@ process BUILD_CONSENSUS {
       fi
     done
 
-    if ! bcftools annotate --rename-chrs rename_chrs.txt -Oz -o norm.vcf.gz '${sample_vcf}' 2>/dev/null \\
-      || ! bcftools index -f norm.vcf.gz 2>/dev/null; then
+    if ! bcftools annotate --rename-chrs rename_chrs.txt -Oz -o norm.vcf.gz '${sample_vcf}' \\
+      || ! bcftools index -f norm.vcf.gz; then
       write_qc_json "FAIL" '${depth_mask_source}' "null" "null" "null" "null" "null" "Failed to normalize contig names or index VCF"
       exit 0
     fi
@@ -575,13 +575,13 @@ process BUILD_CONSENSUS {
 
     # Layer 3 + SNP filter: check whether header declares FORMAT/DP before filtering on it.
     HAS_FMT_DP="\$(bcftools view -h norm.vcf.gz | grep -c '^##FORMAT=<ID=DP,' || true)"
-    SNP_EXPR="(QUAL=\".\" || QUAL>=${min_qual}) && GT=\"alt\" && GT!=\"het\""
+    SNP_EXPR='(QUAL="." || QUAL>='"${min_qual}"') && GT="alt" && GT!="het"'
     if [ "\${HAS_FMT_DP}" -gt 0 ]; then
-      SNP_EXPR="\${SNP_EXPR} && (FMT/DP=\".\" || FMT/DP>=${min_depth})"
+      SNP_EXPR="\${SNP_EXPR}"' && (FMT/DP="." || FMT/DP>='"${min_depth}"')'
     fi
 
-    if ! bcftools view -v snps -m2 -M2 -f 'PASS,.' -i "\${SNP_EXPR}" norm.vcf.gz -Oz -o pass_snps.vcf.gz 2>/dev/null \\
-      || ! bcftools index -f pass_snps.vcf.gz 2>/dev/null; then
+    if ! bcftools view -v snps -m2 -M2 -f 'PASS,.' -i "\${SNP_EXPR}" norm.vcf.gz -Oz -o pass_snps.vcf.gz \\
+      || ! bcftools index -f pass_snps.vcf.gz; then
       write_qc_json "FAIL" '${depth_mask_source}' "null" "null" "null" "null" "null" "Failed to filter SNPs with bcftools"
       exit 0
     fi
@@ -624,7 +624,7 @@ process BUILD_CONSENSUS {
       | LC_ALL=C sort -k1,1 -k2,2n \\
       | awk 'BEGIN{OFS="\\t"; h=0} {if(!h){c=\$1;s=\$2;e=\$3;h=1;next} if(\$1==c && \$2<=e){if(\$3>e)e=\$3} else {print c,s,e;c=\$1;s=\$2;e=\$3}} END{if(h) print c,s,e}' > combined_mask.bed
 
-    if ! bcftools consensus -f '${ref_fasta}' -H A -m combined_mask.bed -M N pass_snps.vcf.gz 2>/dev/null \\
+    if ! bcftools consensus -f '${ref_fasta}' -H A -m combined_mask.bed -M N pass_snps.vcf.gz \\
       | awk -v name='${sample_label}' '/^>/{print ">" name; next} {print}' > '${sample_label}.consensus.fasta'; then
       rm -f '${sample_label}.consensus.fasta'
       write_qc_json "FAIL" '${depth_mask_source}' "\${BREADTH_PCT}" "null" "\${LOWCOV_BP}" "\${VCF_AMBIG_N}" "\${PASS_SNPS}" "bcftools consensus failed"
@@ -935,6 +935,7 @@ process COLLECT_ITOL_ANNOTATIONS {
     val has_existing_itol
     path result_jsons, stageAs: 'in_json/*'
     val has_result_jsons
+    path qc_summary_csv
 
     output:
     path 'results/itol/*.itol.txt', optional: true, emit: itol_annotations
@@ -945,18 +946,91 @@ process COLLECT_ITOL_ANNOTATIONS {
     def run_collate = (!has_existing_itol && has_result_jsons) ? '1' : '0'
     """
     set -euo pipefail
-    mkdir -p results/itol
+    mkdir -p results/itol pass_json
     : > itol_manifest.txt
 
-    if [ "${copy_existing}" = "1" ]; then
-      for f in in_itol/*.itol.txt; do
-        [ -e "\${f}" ] || continue
-        cp "\${f}" "results/itol/\$(basename "\${f}")"
-      done
-    elif [ "${run_collate}" = "1" ]; then
+    python3 - <<'PY' '${qc_summary_csv}' '${copy_existing}' '${run_collate}'
+import csv
+import glob
+import json
+import os
+import pathlib
+import shutil
+import sys
+
+qc_path, copy_mode, collate_mode = sys.argv[1], sys.argv[2], sys.argv[3]
+passing = set()
+with open(qc_path, newline="", encoding="utf-8") as handle:
+    for row in csv.DictReader(handle):
+        status = (row.get("qc_status") or "").strip().upper()
+        sample = (row.get("sample") or "").strip()
+        if sample and status != "FAIL":
+            passing.add(sample)
+
+def split_itol(line, sep_mode):
+    if sep_mode == "TAB":
+        return line.split(chr(9))
+    if sep_mode == "COMMA":
+        return line.split(",")
+    if sep_mode == "SPACE":
+        return line.split()
+    if chr(9) in line:
+        return line.split(chr(9))
+    if "," in line:
+        return line.split(",")
+    return line.split()
+
+if copy_mode == "1":
+    for src in sorted(glob.glob("in_itol/*.itol.txt")):
+        sep_mode = None
+        seen_data = False
+        header_lines = []
+        kept_rows = []
+        with open(src, encoding="utf-8", errors="replace") as handle:
+            for raw in handle:
+                stripped = raw.strip()
+                if not seen_data:
+                    header_lines.append(raw)
+                    upper = stripped.upper()
+                    if upper.startswith("SEPARATOR"):
+                        tokens = upper.replace(",", " ").replace(chr(9), " ").split()
+                        if len(tokens) >= 2 and tokens[1] in ("TAB", "COMMA", "SPACE"):
+                            sep_mode = tokens[1]
+                    elif stripped == "DATA":
+                        seen_data = True
+                else:
+                    if not stripped or stripped.startswith("#"):
+                        kept_rows.append(raw)
+                        continue
+                    fields = split_itol(raw.rstrip(chr(10) + chr(13)), sep_mode)
+                    taxon = fields[0].strip().strip("'\\"") if fields else ""
+                    if taxon in passing:
+                        kept_rows.append(raw)
+        has_taxon = any(line.strip() and not line.strip().startswith("#") for line in kept_rows)
+        if seen_data and has_taxon:
+            out_path = pathlib.Path("results/itol") / os.path.basename(src)
+            out_path.write_text("".join(header_lines + kept_rows), encoding="utf-8")
+
+if collate_mode == "1":
+    for src in sorted(glob.glob("in_json/*.results.json")):
+        base = os.path.basename(src)
+        stem = base[:-len(".results.json")] if base.endswith(".results.json") else os.path.splitext(base)[0]
+        matched = stem in passing
+        if not matched:
+            try:
+                payload = json.loads(pathlib.Path(src).read_text(encoding="utf-8", errors="replace"))
+                sid = str(payload.get("id") or payload.get("sample_id") or "").strip()
+                matched = sid in passing
+            except Exception:
+                matched = False
+        if matched:
+            shutil.copyfile(src, os.path.join("pass_json", base))
+PY
+
+    if [ "${run_collate}" = "1" ] && ls pass_json/*.results.json >/dev/null 2>&1; then
       TB_TMP="\$(mktemp -d "\${TMPDIR:-/tmp}/tbphy-itol.XXXXXX")"
       trap 'rm -rf "\${TB_TMP}"' EXIT
-      if tb-profiler collate --prefix '${analysis_id}' --dir in_json --format txt --itol --temp "\${TB_TMP}"; then
+      if tb-profiler collate --prefix '${analysis_id}' --dir pass_json --format txt --itol --temp "\${TB_TMP}"; then
         for f in '${analysis_id}'.*.itol.txt; do
           [ -e "\${f}" ] || continue
           mv "\${f}" "results/itol/\${f}"
@@ -1097,7 +1171,7 @@ process RENDER_AND_SUMMARIZE {
     printf '<svg/>\\n' > 'results/${analysis_id}.tree.svg'
     printf '%%PDF-1.4\\n' > 'results/${analysis_id}.tree.pdf'
     printf 'PNG\\n' > 'results/${analysis_id}.tree.png'
-    printf '{"analysis_id":"%s","pipeline":"tb-phylogeny","version":"0.2.0"}\\n' '${analysis_id}' > results/run.json
+    printf '{"analysis_id":"%s","pipeline":"tb-phylogeny","version":"0.2.1"}\\n' '${analysis_id}' > results/run.json
     """
 }
 
@@ -1225,10 +1299,11 @@ workflow {
         hasItol,
         hasJson ? resolved.json_files : [dummyFile],
         hasJson,
+        qc.qc_summary,
     )
 
     def metaPayload = [
-        version: '0.2.0',
+        version: '0.2.1',
         analysis_id: analysisId,
         analysis_mode: analysisMode,
         input_mode: resolved.input_mode,

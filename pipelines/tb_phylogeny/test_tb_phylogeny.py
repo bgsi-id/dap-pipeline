@@ -104,7 +104,7 @@ def _install_stub_matplotlib(monkeypatch, recorded_calls: list[dict]):
 def test_descriptor_catalog_and_shared_images():
     descriptor = yaml.safe_load(PIPELINE_YAML.read_text(encoding="utf-8"))
     assert descriptor["id"] == "tb-phylogeny"
-    assert descriptor["version"] == "0.2.0"
+    assert descriptor["version"] == "0.2.1"
     assert descriptor["engine"] == "nextflow"
     assert descriptor["entrypoint"] == "main.nf"
     assert descriptor["data_input"]["allow_project_files_only"] is True
@@ -204,7 +204,7 @@ def test_descriptor_catalog_and_shared_images():
 def test_main_nf_and_config_enforce_parallel_consensus_ondemand_and_cap():
     config_text = NEXTFLOW_CONFIG.read_text(encoding="utf-8")
     assert re.search(r"plugins\s*\{\s*id\s+'nf-amazon@3\.9\.2'\s*\}", config_text)
-    assert "version = '0.2.0'" in config_text
+    assert "version = '0.2.1'" in config_text
     assert "karpenter.sh/capacity-type=on-demand,dap.bgsi.go.id/runtime-pool=cpu-amd64-ondemand" in config_text
     assert "params.iqtree_memory_gb = 32" in config_text
     assert "params.iqtree_max_cpus = 16" in config_text
@@ -233,6 +233,11 @@ def test_main_nf_and_config_enforce_parallel_consensus_ondemand_and_cap():
     assert "tb-profiler collate" in nf_text
     assert "../iqtree_phylogeny/bin/render_tree.py" in nf_text
     assert "bin/render_tree_html.py" in nf_text
+    assert 'SNP_EXPR=\'(QUAL="."' in nf_text
+    assert 'SNP_EXPR="(QUAL=\\".\\"' not in nf_text
+    assert "path qc_summary_csv" in nf_text
+    assert "qc.qc_summary" in nf_text
+    assert "def matched = files(pattern)" in nf_text
     assert nf_text.count("\n    stub:\n") == 9
 
 
@@ -490,7 +495,16 @@ def test_render_tree_annotated_and_interactive_html_are_safe_and_self_contained(
     ]) == 0
     assert json.loads((tmp_path / "plot_meta.json").read_text(encoding="utf-8"))["annotated"] is True
     assert any(call["kind"] == "scatter" for call in recorded)
-    assert any(call["kind"] == "legend" for call in recorded)
+    legend_calls = [call for call in recorded if call["kind"] == "legend"]
+    assert legend_calls
+    assert legend_calls[0]["kwargs"]["title"] == "Lineage & DR"
+    dr_plot_labels = [
+        call["kwargs"].get("label", "")
+        for call in recorded
+        if call["kind"] == "plot" and str(call["kwargs"].get("label", "")).startswith("DR: ")
+    ]
+    assert "DR: MDR-TB" in dr_plot_labels
+    assert "DR: Susceptible" in dr_plot_labels
 
     html_mod = _load_module(RENDER_HTML_SCRIPT, "render_tree_html_test")
     # Also test escaping of '</script>' inside title & sample notes
@@ -553,7 +567,7 @@ def test_build_run_summary_includes_reference_samples_and_itol(tmp_path):
     itol_manifest = tmp_path / "itol.txt"
     itol_manifest.write_text("results/itol/tbprofiler.lineage.itol.txt\nresults/itol/tbprofiler.dr.itol.txt\n", encoding="utf-8")
     meta_b64 = base64.b64encode(json.dumps({
-        "version": "0.2.0",
+        "version": "0.2.1",
         "analysis_id": "tb-rspi-01",
         "analysis_mode": "standard",
         "input_mode": "vcf_folder",
@@ -585,7 +599,7 @@ def test_build_run_summary_includes_reference_samples_and_itol(tmp_path):
     ]) == 0
     summary = json.loads(out_file.read_text(encoding="utf-8"))
     assert summary["pipeline"] == "tb-phylogeny"
-    assert summary["version"] == "0.2.0"
+    assert summary["version"] == "0.2.1"
     assert summary["analysis_mode"] == "standard"
     assert summary["min_depth"] == 10
     assert summary["bootstrap_replicates"] == 0

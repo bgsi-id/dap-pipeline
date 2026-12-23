@@ -59,8 +59,10 @@ outputs.
 4. Run `tb-profiler profile --platform <platform> --csv --txt` per sample (on
    `latest`, using container-local `--temp` scratch and `--ram` sized to the
    pod allocation, `--call_whole_genome` enabled by default for downstream
-   phylogenetics, and automatic single retry via `--no_delly` if `delly` cannot
-   estimate library parameters on sparse/targeted libraries), index `bam/*.bam`,
+   phylogenetics, `--caller bcftools` automatically enabled for `nanopore`
+   while `illumina`/`pacbio` keep default `freebayes`, and automatic single
+   retry via `--no_delly` if `delly` cannot estimate library parameters on
+   sparse/targeted libraries), index `bam/*.bam`,
    and compute per-sample low-coverage intervals (`depth < min_depth`, default
    `10x`) via `samtools depth -aa` into `coverage/<sample>.lowcov.bed.gz` and
    `coverage/<sample>.coverage_stats.json`.

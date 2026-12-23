@@ -45,7 +45,8 @@ sample-level `vcf` assets.
    (`clusters_per_sample.csv` for preview; aggregate `cluster_summary.csv`
    without individual identifiers for Airlock reporting).
 7. **Bundle iTOL annotations, annotated plots & self-contained HTML viewer:**
-   Copies `*.itol.txt` or collates `*.results.json`, renders lineage- and
+   Copies `*.itol.txt` or collates `*.results.json` strictly for QC-passing
+   samples (matching `results/qc_summary.csv`), renders lineage- and
    DR-annotated `SVG` / `PDF` / `PNG` plots (`render_tree.py`), and generates a
    zero-CDN interactive `results/<analysis_id>.tree.html` viewer plus `results/run.json`.
 
