@@ -390,6 +390,17 @@ def test_build_run_summary_parses_iqtree_report_and_metadata(tmp_path):
     assert summary["plot"]["layout"] == "circular"
     assert summary["outputs"]["snp_alignment"] == "results/mtb-rspi-rsp.snps.fasta"
 
+    # IQ-TREE 2.4.0 built-date header without "multicore version"
+    report.write_text(
+        "IQ-TREE 2.4.0 built Feb 12 2025\n"
+        "Model of substitution: GTR+F+G4\n"
+        "Log-likelihood of the tree: -5149051.3452 (s.e. 679.2)\n"
+        "Total tree length (sum of branch lengths): 0.0003\n",
+        encoding="utf-8",
+    )
+    parsed_240 = mod.parse_iqtree_report(report)
+    assert parsed_240["iqtree_version"] == "2.4.0"
+
 
 def test_readme_documents_ondemand_and_outputs():
     readme = README_MD.read_text(encoding="utf-8")
